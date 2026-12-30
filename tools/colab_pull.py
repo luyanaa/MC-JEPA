@@ -67,7 +67,20 @@ def find_latest_remote_ckpt(session: str, remote_dir: str) -> tuple[int, str]:
     return int(step_s), path.strip()
 
 
-def backup_once(session: str, arm: str, backup_root: Path, remote_run_root: str = "/content/mcjepa_runs") -> Path | None:
+def _prune_local_backups(backup_root: Path, session: str, arm: str, keep: int) -> None:
+    if keep <= 0:
+        return
+    base = Path(backup_root) / session / arm
+    ckpts = sorted(
+        [p for p in base.glob("global_step_*") if (p / "trainer_state.pt").exists()],
+        key=lambda p: int(p.name.split("_")[-1]),
+    )
+    for old in ckpts[:-keep]:
+        print(f"[backup] pruning old local backup {old}", flush=True)
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def backup_once(session: str, arm: str, backup_root: Path, remote_run_root: str = "/content/mcjepa_runs", keep: int = 3) -> Path | None:
     remote_dir = f"{remote_run_root}/{arm}"
     step, ckpt = find_latest_remote_ckpt(session, remote_dir)
     dst_dir = Path(backup_root) / session / arm / f"global_step_{step}"
@@ -96,6 +109,7 @@ def backup_once(session: str, arm: str, backup_root: Path, remote_run_root: str 
             shutil.rmtree(dst_dir)
         tmp_dst.rename(dst_dir)
     print(f"[backup] saved step {step} ({ckpt_name}) -> {dst_dir}")
+    _prune_local_backups(backup_root, session, arm, keep)
     return dst_dir
 
 
@@ -129,13 +143,14 @@ def main():
         p.add_argument("--interval-sec", type=int, default=1800)
         p.add_argument("--sync-root", default="/content/mcjepa_sync")
         p.add_argument("--backup-session", default=None)
+        p.add_argument("--keep", type=int, default=3, help="local max step backups kept per arm (0 = unlimited)")
     args = ap.parse_args()
     if args.cmd == "backup":
-        backup_once(args.session, args.arm, args.backup_root)
+        backup_once(args.session, args.arm, args.backup_root, keep=args.keep)
     elif args.cmd == "loop":
         while True:
             try:
-                backup_once(args.session, args.arm, args.backup_root)
+                backup_once(args.session, args.arm, args.backup_root, keep=args.keep)
             except Exception as e:
                 print(f"[backup] WARN: {e}")
             time.sleep(args.interval_sec)
