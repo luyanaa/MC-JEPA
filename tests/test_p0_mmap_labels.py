@@ -141,5 +141,33 @@ class TestMMapLabelsAndSeries(unittest.TestCase):
         np.testing.assert_array_equal(dates_int, expected)
 
 
+    def test_07_alpha158_streaming_v4_v3_parity_with_halts(self):
+        import shutil
+        from tools.baselines import alpha158
+
+        start, end = 20190102, 20190701
+        a_v4, tmp_v4 = alpha158.compute_streaming(self.v4_ooc_prefix, start, end, progress=False)
+        try:
+            a_v3, tmp_v3 = alpha158.compute_streaming(self.v3_prefix, start, end, progress=False)
+            try:
+                np.testing.assert_array_equal(a_v4["symbol"], a_v3["symbol"])
+                np.testing.assert_array_equal(a_v4["date"], a_v3["date"])
+                self.assertEqual(a_v4["alpha158"].shape[1], 158)
+                np.testing.assert_allclose(
+                    np.asarray(a_v4["alpha158"]), np.asarray(a_v3["alpha158"]),
+                    rtol=1e-4, atol=1e-5, equal_nan=True,
+                )
+                expected = sum(
+                    int(((np.unique(b["ts"] // 1_000_000) >= start) & (np.unique(b["ts"] // 1_000_000) < end)).sum())
+                    for b in self.per_symbol.values()
+                )
+                self.assertEqual(len(a_v4["date"]), expected)
+                self.assertGreater(len(a_v4["date"]), 600)  # guard against uint8-indexing collapse (~8 days/sym)
+            finally:
+                shutil.rmtree(tmp_v3, ignore_errors=True)
+        finally:
+            shutil.rmtree(tmp_v4, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

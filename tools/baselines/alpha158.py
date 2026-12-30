@@ -302,7 +302,8 @@ def compute_streaming(
                 sids = np.array([s], dtype=np.int64)
                 for ta in range(0, data.num_timestamps, slice_t):
                     tb = min(ta + slice_t, data.num_timestamps)
-                    valid = data.grid("valid", ta, tb, sids)[0]
+                    # data.valid returns bool [1, t1-t0]; raw grid("valid") is uint8 and would do fancy indexing.
+                    valid = data.valid(ta, tb, sids)[0]
                     if not valid.any():
                         continue
                     ts_s = timeline[ta:tb][valid]
