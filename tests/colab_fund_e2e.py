@@ -250,12 +250,11 @@ def build_pit_features(v3_prefix: str, symbols: list[str], results: dict) -> tup
     # Regular snapshots every ~20 trading days for most symbols; keep symbols 62 and 63 quiet near 2022-04-01.
     rows = []
     industries = ["tech", "finance", "consumer"]
-    quiet_start = int(np.searchsorted(cal, 20220320))
     for s_idx, sym in enumerate(symbols):
+        if s_idx >= len(symbols) - 2:
+            continue  # reserve the last two symbols for the single-shot 09:15 cutoff test below
         ind = industries[s_idx % len(industries)]
         for k in range(5, len(cal), 20):
-            if s_idx >= len(symbols) - 2 and quiet_start - 15 <= k <= quiet_start + 25:
-                continue  # ensure no competing snapshot inside the boundary window
             r = {
                 "symbol": sym, "ann_date": int(cal[k]), "ann_dt": np.nan,
                 "ep": float(rng.normal(0.05, 0.02)), "bp": float(rng.normal(0.5, 0.15)),
