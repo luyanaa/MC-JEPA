@@ -26,7 +26,19 @@ from pathlib import Path
 COLAB_BIN = os.environ.get("COLAB_BIN") or shutil.which("colab") or str(Path.home() / ".local/bin" / "colab")
 
 
+def _ssh_cmd(session: str) -> list[str]:
+    # Pass -i explicitly when running under a sandbox that cannot read ~/.ssh/id_ed25519.
+    cmd = [COLAB_BIN, "ssh", "-s", session]
+    if os.environ.get("COLAB_SSH_KEY"):
+        cmd += ["-i", os.environ["COLAB_SSH_KEY"]]
+    return cmd
+
+
 def _run(cmd: list[str], timeout: int = 600, stdin_text: str | None = None) -> str:
+    cmd = list(cmd)
+    if len(cmd) >= 2 and Path(cmd[0]).name == "colab" and cmd[1] == "ssh":
+        session = cmd[cmd.index("-s") + 1]
+        cmd = [*_ssh_cmd(session), *cmd[cmd.index("--") :]]
     p = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
         raise RuntimeError(f"command failed ({p.returncode}): {' '.join(cmd)}\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}")

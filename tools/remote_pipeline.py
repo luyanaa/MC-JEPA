@@ -333,7 +333,7 @@ def main(
             # include model.safetensors (unlike the earlier pilot, weights are NEVER excluded)
             with tarfile.open(bundle, "w:gz") as tar:
                 for f in ckpt.iterdir():
-                    if f.is_file() and f.name in ("model.safetensors", "config.json", "trainer_state.pt", "state.json"):
+                    if f.is_file() and f.name in ("model.safetensors", "config.json", "config.yaml", "trainer_state.pt", "state.json"):
                         tar.add(f, arcname=f"{arm}/{ckpt.name}/{f.name}")
                 for name in ("config.yaml", "train.log", "launcher.log"):
                     f = run_root / name
