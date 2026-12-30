@@ -33,7 +33,7 @@ class TestSymbolMajorMirror(unittest.TestCase):
             bsm.main,
             [
                 "--prefix", cls.v4_prefix, "--out-dir", str(cls.mirror_dir),
-                "--chunk-symbols", "7", "--time-chunk", "317",
+                "--write-symbols", "5", "--time-chunk", "317",
             ],
         )
         if r.exit_code != 0:
