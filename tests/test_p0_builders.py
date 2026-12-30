@@ -193,7 +193,8 @@ class TestHFBuilderOffline(unittest.TestCase):
             # reference via MMapIndexedDatasetV4Builder on exact per-symbol bars
             data = MMapIndexedDatasetV4(out_prefix)
             self.assertFalse(Path(out_prefix + ".build_progress.json").exists())
-            features = {f.name: np.dtype(f.dtype) for f in FEATURES}
+            dt_by_name = {f.name: np.dtype(f.dtype) for f in FEATURES}
+            features = {n: dt_by_name[n] for n in ("open", "high", "low", "close", "volume")}
             bld = MMapIndexedDatasetV4Builder(ref_prefix, data.symbols, data.timeline, block_size=16)
             vgrid = bld.new_grid(np.uint8)
             grids = {n: bld.new_grid(dt) for n, dt in features.items()}
