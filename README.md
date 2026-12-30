@@ -188,6 +188,20 @@ Notebooks:
 - [`tools/kaggle_push_run.py`](tools/kaggle_push_run.py) — host-side helper that packages a small kernel bootstrap pushing
   a Kaggle GPU kernel (`kaggle kernels push`) and pulls outputs/checkpoints back via `kaggle kernels output`.
 
+### Symbol-major mirror & unattended 20k runs (12h Colab T4 rollover)
+
+Full A-share v4 (`[K, S, B]` layout, 5,415 symbols, ~68 GiB) random panels read ~64-byte runs 346 KB apart, touching
+~12k pages per item (~530 ms/item on 12 GiB RAM). `tools/build_symbol_major_mirror.py` transposes v4 in ONE sequential
+stream into a contiguous `[S, T, F]` `ohlcv.npy` + `valid.npy` mirror (~14 min, resumable by time chunk). With
+`data.symbol_major_dir` (auto-set by `tools/remote_pipeline` when `<data_dir>/symmajor` exists), `CrossSectionPanelDataset`
+reads each stock window via one contiguous `pread` and uses a chunk-cumsum precomputed eligibility table (identical
+windows, normalization, RNG subsampling, and exact resume; unit-tested). Alpha158 accepts `--symbol-major-dir` +
+`--num-workers` to read contiguous stock rows in parallel instead of thrashing the v4 grid.
+
+Checkpoints are persisted off-VM to a private Kaggle Dataset via `tools/kaggle_ckpt_sync.py` (`once`/`loop`/`restore`),
+and `tools/colab_supervisor.py run` runs on the host (light HTTPS polling) to finish the mirror, start 20k training,
+restart crashed jobs, and rotate to a new Colab T4 session after 12h VM reclamation by restoring from Kaggle Dataset.
+
 ### 3. Tests
 
 Pure stdlib `unittest` suites in `tests/test_p0_*.py` run offline on CPU:
