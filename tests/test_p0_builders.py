@@ -156,6 +156,7 @@ class TestHFBuilderOffline(unittest.TestCase):
 
             out_prefix = str(root / "data" / "all-ohlcv")
             ref_prefix = str(root / "ref" / "all-ohlcv")
+            Path(ref_prefix).parent.mkdir(parents=True, exist_ok=True)
             args = [
                 "--out-prefix", out_prefix, "--start", "20150101", "--end", "20151231", "--exchanges", "SH,SZ",
                 "--batch-symbols", "2", "--download-workers", "2", "--block-size", "16",
