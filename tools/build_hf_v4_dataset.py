@@ -407,10 +407,11 @@ def main(
     chunk_blocks = max(1, min(nblocks, (128 * 1024) // max(1, 4 * B)))
     srcs = {n: np.load(str(stage_paths[n]), mmap_mode="r") for n in stage_dtypes}
     t_start = time.time()
+    start_block = k_done  # immutable loop start; k_done only tracks progress reporting
     with OutOfCoreV4Writer(out_prefix, symbols, timeline, features, block_size=B, resume=resume_t) as writer:
         for name, dtype in (("valid", np.dtype(np.uint8)), *features.items()):
             with writer.open_grid(name) as out_grid:
-                for c0 in range(k_done, nblocks, chunk_blocks):
+                for c0 in range(start_block, nblocks, chunk_blocks):
                     c1 = min(c0 + chunk_blocks, nblocks)
                     t0, t1_pad = c0 * B, c1 * B
                     t1 = min(t1_pad, T)
