@@ -111,6 +111,110 @@ class TestHFBuilderOffline(unittest.TestCase):
             self.assertEqual(r2.exit_code, 0)
             self.assertIn("already complete", r2.output)
 
+    def test_partial_halts_byte_parity_and_stage_transpose_resume(self):
+        from mc_jepa.datasets.v4.indexed_dataset import MMapIndexedDatasetV4Builder
+        from tools.feature_constants import FEATURES
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dates = pd.bdate_range("2015-01-05", periods=20).strftime("%Y%m%d").astype(np.int64).to_numpy()
+            cov = pd.DataFrame(
+                [
+                    {"symbol": "000001", "exchange": "SZ", "file": "data/sz.parquet"},
+                    {"symbol": "600000", "exchange": "SH", "file": "data/sh0.parquet"},
+                    {"symbol": "600001", "exchange": "SH", "file": "data/sh1.parquet"},
+                    {"symbol": "600002", "exchange": "SH", "file": "data/sh2.parquet"},
+                ]
+            ).sort_values(["exchange", "symbol"]).reset_index(drop=True)
+            base_payloads = {
+                row.file: _make_hf_parquet(dates, 100 + i) for i, row in enumerate(cov.itertuples(index=False))
+            }
+            # make first stock miss 3 trading days and last stock miss half of each day (partial-day bars)
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            tbl = pq.read_table(io.BytesIO(base_payloads["data/sz.parquet"])).to_pandas()
+            miss_days = set(dates[[2, 3, 10]].tolist())
+            d_ints = pd.to_datetime(tbl["timestamp"]).dt.strftime("%Y%m%d").astype(np.int64).to_numpy()
+            tbl = tbl[~np.isin(d_ints, list(miss_days))]
+            buf = io.BytesIO()
+            pq.write_table(pa.Table.from_pandas(tbl), buf, compression="zstd")
+            base_payloads["data/sz.parquet"] = buf.getvalue()
+
+            tbl_last = pq.read_table(io.BytesIO(base_payloads["data/sh2.parquet"])).to_pandas()
+            hrs = pd.to_datetime(tbl_last["timestamp"]).dt.hour
+            tbl_last = tbl_last[hrs >= 12]
+            buf = io.BytesIO()
+            pq.write_table(pa.Table.from_pandas(tbl_last), buf, compression="zstd")
+            base_payloads["data/sh2.parquet"] = buf.getvalue()
+
+            def fake_fetch(session, url, timeout=180):
+                for rel, blob in base_payloads.items():
+                    if url.endswith(rel):
+                        return blob
+                raise FileNotFoundError(url)
+
+            out_prefix = str(root / "data" / "all-ohlcv")
+            ref_prefix = str(root / "ref" / "all-ohlcv")
+            args = [
+                "--out-prefix", out_prefix, "--start", "20150101", "--end", "20151231", "--exchanges", "SH,SZ",
+                "--batch-symbols", "2", "--download-workers", "2", "--block-size", "16",
+            ]
+            with mock.patch.object(hfbuild, "load_metadata", return_value=(dates, cov, "https://hf.mock")), \
+                    mock.patch.object(hfbuild, "fetch_bytes", side_effect=fake_fetch):
+                # 1) simulate crash after batch 1's progress commit during stage
+                real_json = hfbuild._atomic_json
+                calls = {"n": 0}
+
+                def boom_stage(path, obj):
+                    calls["n"] += 1
+                    if calls["n"] == 2 and obj.get("phase") == "stage":
+                        raise RuntimeError("simulated stage crash")
+                    real_json(path, obj)
+
+                with mock.patch.object(hfbuild, "_atomic_json", side_effect=boom_stage):
+                    r_crash = CliRunner().invoke(hfbuild.main, args)
+                self.assertNotEqual(r_crash.exit_code, 0)
+                self.assertTrue(Path(out_prefix + ".build_progress.json").exists())
+
+                # 2) resume stage, then crash during transpose finalize -> progress is at phase=transpose, next_block>0
+                with mock.patch.object(hfbuild.OutOfCoreV4Writer, "finalize", side_effect=RuntimeError("simulated transpose crash")):
+                    r_crash2 = CliRunner().invoke(hfbuild.main, args)
+                self.assertNotEqual(r_crash2.exit_code, 0)
+                pr = json.loads(Path(out_prefix + ".build_progress.json").read_text())
+                self.assertEqual(pr["phase"], "transpose")
+                self.assertGreater(pr["next_block"], 0)
+
+                # 3) resume transpose from saved checkpoint progress and finish
+                r_ok = CliRunner().invoke(hfbuild.main, args)
+                self.assertEqual(r_ok.exit_code, 0, msg=f"{r_ok.output}\n{r_ok.exception}")
+
+            # reference via MMapIndexedDatasetV4Builder on exact per-symbol bars
+            data = MMapIndexedDatasetV4(out_prefix)
+            self.assertFalse(Path(out_prefix + ".build_progress.json").exists())
+            features = {f.name: np.dtype(f.dtype) for f in FEATURES}
+            bld = MMapIndexedDatasetV4Builder(ref_prefix, data.symbols, data.timeline, block_size=16)
+            vgrid = bld.new_grid(np.uint8)
+            grids = {n: bld.new_grid(dt) for n, dt in features.items()}
+            # decode reference bars from original fetched tables via _fetch_one_stock
+            date_lut_min = int(dates[0])
+            date_lut = np.full(int(dates[-1]) - date_lut_min + 1, -1, dtype=np.int64)
+            date_lut[dates - date_lut_min] = np.arange(len(dates), dtype=np.int64)
+            with mock.patch.object(hfbuild, "fetch_bytes", side_effect=fake_fetch):
+                for sid, row in enumerate(cov.itertuples(index=False)):
+                    res = hfbuild._fetch_one_stock("https://hf.mock", row.file, 20150101, 20151231, dates, date_lut_min, date_lut)
+                    time_ids, vals = res
+                    tids = time_ids
+                    flat_idx = bld.cell_index(tids, np.full(len(tids), sid, dtype=np.int64))
+                    vgrid.reshape(-1)[flat_idx] = 1
+                    for n in features:
+                        grids[n].reshape(-1)[flat_idx] = hfbuild.cast_checked(n, vals[n], features[n])
+            bld.add_valid(vgrid)
+            for n, g in grids.items():
+                bld.add_feature(n, g)
+            bld.finalize(metadata={"time_interval": 1})
+            self.assertEqual(Path(out_prefix + ".bin").read_bytes(), Path(ref_prefix + ".bin").read_bytes())
+
 
 class TestProcessMmapV4(unittest.TestCase):
     def test_parquet_chunks_build_keeps_post_2022_dates_and_values(self):
