@@ -5,6 +5,7 @@ import torch
 from torch.utils.data import Dataset
 
 from mc_jepa.datasets.daily import DailyBars
+from mc_jepa.datasets.fund import FundFeatures
 from mc_jepa.datasets.interfaces import PanelSample
 from mc_jepa.datasets.v4.indexed_dataset import MMapIndexedDatasetV4
 
@@ -49,6 +50,8 @@ class CrossSectionPanelDataset(Dataset):
         daily_dir: str | None = None,
         daily_lookback: int = 0,
         daily_feature_set: str = "features-1",
+        fund_path: str | None = None,
+        fund_columns: Sequence[str] | None = None,
     ):
         """
         Args:
@@ -83,6 +86,9 @@ class CrossSectionPanelDataset(Dataset):
         if daily_lookback > 0:
             assert daily_dir is not None, "daily_lookback needs daily_dir"
             self.daily = DailyBars(daily_dir, self.data.symbols, daily_lookback, daily_feature_set)
+        self.fund = None
+        if fund_path is not None:
+            self.fund = FundFeatures(fund_path, self.data.symbols, fund_columns)
 
         if symbols is None:
             self.symbol_mask = np.ones(self.data.num_symbols, dtype=bool)
@@ -127,6 +133,8 @@ class CrossSectionPanelDataset(Dataset):
         }
         if self.daily is not None:
             sample["daily"] = torch.from_numpy(self.daily(panel.symbol_ids, int(panel.timestamp) // 1_000_000))
+        if self.fund is not None:
+            sample["fund"] = torch.from_numpy(self.fund(panel.symbol_ids, int(panel.timestamp) // 1_000_000))
         if self.normalize:
             context = values[:, : self.lookback]
             mean = context.mean(axis=1, keepdims=True)

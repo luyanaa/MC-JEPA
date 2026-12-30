@@ -13,6 +13,7 @@ class PanelSample(TypedDict):
     mean: NotRequired[torch.Tensor]  # [N, F], context mean, only if normalize
     std: NotRequired[torch.Tensor]  # [N, F], context std, only if normalize
     daily: NotRequired[torch.Tensor]  # [N, daily_lookback, DAILY_FEATURES], only with daily_lookback
+    fund: NotRequired[torch.Tensor]  # [N, fund_features], only with data.fund_path
 
 
 class SeriesSample(TypedDict):
@@ -25,3 +26,4 @@ class SeriesSample(TypedDict):
     mean: NotRequired[torch.Tensor]  # [F], context mean, only if normalize
     std: NotRequired[torch.Tensor]  # [F], context std, only if normalize
     daily: NotRequired[torch.Tensor]  # [daily_lookback, DAILY_FEATURES], only with daily_lookback
+    fund: NotRequired[torch.Tensor]  # [fund_features], only with data.fund_path

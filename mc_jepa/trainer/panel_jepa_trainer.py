@@ -166,6 +166,11 @@ class PanelJepaTrainer:
             "daily_lookback": daily_lookback,
             "daily_feature_set": getattr(self.model_config, "daily_feature_set", "features-1"),
         }
+        fund_columns = data.get("fund_columns")
+        fund = {
+            "fund_path": data.get("fund_path"),  # PIT fundamental/event table, for model.fund_features
+            "fund_columns": None if fund_columns is None else list(fund_columns),
+        }
         if self.data_format == "series":
             return StockSeriesDataset(
                 data_prefix=os.path.expanduser(split.prefix),
@@ -181,6 +186,7 @@ class PanelJepaTrainer:
                 normalize=True,
                 warmup=data.mmap_warmup,
                 **daily,
+                **fund,
             )
         return CrossSectionPanelDataset(
             data_prefix=os.path.expanduser(split.prefix),
@@ -199,6 +205,7 @@ class PanelJepaTrainer:
             normalize=True,
             warmup=data.mmap_warmup,
             **daily,
+            **fund,
         )
 
     def _collate_fn(self):
@@ -312,6 +319,7 @@ class PanelJepaTrainer:
                 mean=batch.get("mean"),  # per-window normalization statistics, for config.scale_token
                 std=batch.get("std"),
                 daily=batch.get("daily"),  # daily bars before the decision date, for model.daily_lookback
+                fund=batch.get("fund"),  # PIT fundamentals/events, for model.fund_features (online only)
                 timestamp=batch.get("timestamp"),  # decision times, for model.condition_placebo
                 return_diagnostics=diagnostics,
             )

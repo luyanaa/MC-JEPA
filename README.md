@@ -92,6 +92,79 @@ python -m tools.eval_jepa_probe probe --embeddings $CKPT/probe/embeddings.npz --
     --extra var/probe/alpha158.npz --features alpha158
 ```
 
+## Fundamental / valuation / event prefix tokens (`fund_token` extension, local modification)
+
+Adds an optional online-only prefix-token input for point-in-time fundamental, valuation and aggregated event
+features, on top of the paper-aligned MC-JEPA objective. With `model.fund_features > 0` (number of features `F_fund`)
+and `model.fund_tokens` (`T_f`, default 1), the encoder projects each stock's `F_fund`-d vector through
+`fund_embed` (Linear -> GELU -> Linear) into `T_f` prefix tokens inserted after CLS / scale / daily tokens and before
+the 96 intraday patches, with no position embeddings (CLS stays at index 0, `readout=cls` unchanged, predictor input
+width still `D`).
+
+- **Online encoder only**: like `daily_lookback`, `fund` never enters `target_encoder`, so targets remain pure
+  market-behavior embeddings and fundamentals act as conditioning priors rather than target leakage.
+- **Where it plugs in**: `mc_jepa/models/qtsmfjepa/{configuration,modeling}_qtsmfjepa.py`,
+  `mc_jepa/datasets/fund.py` (in-memory `(symbol, date)` lookup from a parquet table), all three datasets
+  (`v3 StockSeriesDataset`, `v4 CrossSectionPanelDataset`, `v4 CrossSectionSeriesDataset`), `PanelJepaTrainer`
+  (`data.fund_path`, `data.fund_columns`) and `tools/eval_jepa_probe.py` (`embed` and `compute_embeddings`).
+
+### 1. Build the PIT feature table
+
+```bash
+python -m tools.build_fund_features \
+  --prefix /data/mmap/v3/1min/all-ohlcv \
+  --snapshots /data/pit/snapshots.parquet \
+  --events /data/pit/events.parquet \
+  --feature-cols ep,bp,roe,rev_yoy,profit_yoy,cons_eps_chg_1m \
+  --industry-col industry \
+  --start 20150101 --end 20251231 \
+  --out /data/fund/ohlcv-fund \
+  --probe-embeddings /path/to/existing/global_step_20000/probe/embeddings.npz   # optional: also writes fund_extra.npz
+```
+
+Input schema and exact visibility rules are documented in `tools/build_fund_features.py`'s module docstring. In short:
+date-only announcements are assumed public **after close** of `announce_date`; row `(symbol, date=d)` only sees
+records strictly before **`d 09:15:00`** (pre-open of trading day `d`), so the same leak-free vector serves all 24
+intraday anchors of day `d` and 15:00 / 11:30 probes (identical features in training and probing -> zero train/serve
+skew). Snapshot features are winsorized, optionally industry-demeaned, z-scored and clipped per date; event streams
+become per-type `ev_<type>_{cnt20,val20,decay60,days_since}` columns.
+
+Outputs in `--out`: `fund_table.parquet` (training table) and `fund_meta.json` (`feature_columns`, `fund_features`
+count, `fund_tokens_suggestion`).
+
+### 2. Train with `fund_token` (or warm-start from an existing MC-JEPA run)
+
+Config template: `mc_jepa/configs/panel/mc-jepa-fund-panel-ohlcv-10m.yaml` (paper MC-JEPA + `fund_features`/`fund_tokens`).
+
+```bash
+# Set data.fund_path to an ABSOLUTE plain-string path (not a ${...} Hydra interpolation), and model.fund_features
+# to fund_meta.json["fund_features"] (encoder asserts fund.shape[-1] == config.fund_features).
+torchrun --nproc_per_node=2 -m mc_jepa.trainer.panel_jepa_trainer \
+  --config-name=mc-jepa-fund-panel-ohlcv-10m \
+  data.train.prefix=/data/mmap/v4/1min/all-ohlcv \
+  data.fund_path=/data/fund/ohlcv-fund/fund_table.parquet \
+  model.fund_features=<F_from_fund_meta_json> model.fund_tokens=2 \
+  trainer.default_local_dir=/runs/mc-jepa-fund/exp1 \
+  trainer.init_model_from=/runs/mc-jepa-vanilla/global_step_20000   # optional warm start
+```
+
+Warm start tip: use `trainer.init_model_from` (modules absent from the old checkpoint, i.e. `fund_embed`, keep fresh
+initialization and CLS output width is unchanged). Do **not** use `trainer.init_encoder_from` from a non-fund
+checkpoint — `load_encoders` asserts strict key equality for encoder weights.
+
+### 3. Probe and validate incremental value
+
+`embed` rebuilds `fund` automatically from the parent `config.yaml` (`data.fund_path` / `data.fund_columns`) when
+`model.fund_features > 0`, so the exported `online` state already conditions on fundamentals. Standard ridge probe
+(`--all-preds` for paired tests) works as usual.
+
+To check how much gain is genuine representation improvement vs. simply reading fundamentals, also run:
+1. `online` from a vanilla MC-JEPA checkpoint (no fund input in pretraining);
+2. `fund_extra.npz` alone via `probe --extra fund_extra.npz --features fund`;
+3. `online + fund` on the vanilla encoder via `probe --extra fund_extra.npz --features online+fund` (late fusion);
+4. compare against the pretraining-time fused model's `online` on 20d / 60d targets (and orthogonalize predictions
+   against industry/size/value to isolate incremental signal).
+
 ## License
 
 Apache License 2.0 (see [LICENSE](LICENSE)). Code vendored under `external/` keeps its own license.

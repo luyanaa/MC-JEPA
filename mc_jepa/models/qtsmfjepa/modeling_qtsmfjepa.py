@@ -41,6 +41,11 @@ Panel mixer (``panel_mixer_layers > 0``): the stock head reads z~_i = M({z_j : j
 stock-stock attention over the panel's context states, instead of z_i, so peers' histories can inform stock i's
 future (relative moves, lead-lag). With ``freeze_encoder`` only M and the heads train on top of a fixed encoder.
 
+Fundamental / event prefix tokens (``fund_features > 0``): the online encoder receives ``fund`` [B, N, fund_features]
+per decision date (``mc_jepa/datasets/fund.py``), projected by ``fund_embed`` into ``fund_tokens`` prefix tokens after
+CLS / scale / daily tokens and before the intraday patches (no position embeddings, CLS stays at index 0). The target
+encoder never sees ``fund``, so targets stay pure market-behavior embeddings.
+
 Each target is standardized by its running mean and total variance before the MSE, so predicting zero scores ~1,
 the loss reads as ~(1 - R^2), and neither the common nor the residual target dominates by scale.
 """
@@ -124,6 +129,8 @@ class QTSMFJepaStockEncoder(nn.Module):
     CLS token; it has no position embedding, its MLP output tells it apart. With ``config.daily_lookback``, optional
     daily bars [S, daily_lookback, daily_features] become daily_lookback / daily_patch_len more tokens, with their
     own position embeddings, between those and the intraday patches (the target encoder is called without them).
+    With ``config.fund_features``, optional fundamentals [S, fund_features] become ``config.fund_tokens`` more
+    prefix tokens after them (also online only, no position embeddings).
     """
 
     def __init__(self, config: QTSMFJepaConfig):
@@ -147,6 +154,15 @@ class QTSMFJepaStockEncoder(nn.Module):
             self.daily_embed = nn.Linear(config.daily_patch_len * config.daily_features, config.hidden_size)
             num_daily = config.daily_lookback // config.daily_patch_len
             self.daily_position_embeddings = nn.Parameter(torch.zeros(1, num_daily, config.hidden_size))
+        self.fund_features = config.fund_features
+        self.fund_tokens = config.fund_tokens
+        self.fund_embed = None
+        if config.fund_features > 0:
+            self.fund_embed = nn.Sequential(
+                nn.Linear(config.fund_features, config.hidden_size),
+                ACT2FN[config.hidden_act],
+                nn.Linear(config.hidden_size, config.hidden_size * config.fund_tokens),
+            )
         self.dropout = nn.Dropout(config.hidden_dropout_prob)
         self.layers = nn.ModuleList([QTSMFJepaEncoderLayer(config) for _ in range(config.num_hidden_layers)])
         self.norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
@@ -157,6 +173,7 @@ class QTSMFJepaStockEncoder(nn.Module):
         scale: torch.Tensor | None = None,
         readout: str = "cls",
         daily: torch.Tensor | None = None,
+        fund: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``readout``: ``"cls"`` returns the CLS state, ``"mean"`` the mean intraday patch state."""
         S, L, F_ = x.shape
@@ -180,6 +197,17 @@ class QTSMFJepaStockEncoder(nn.Module):
             daily_tokens = self.daily_embed(daily) + self.daily_position_embeddings[:, :num_daily]
             k = h.shape[1] - num_patches  # CLS (and scale) tokens
             h = torch.cat([h[:, :k], daily_tokens, h[:, k:]], dim=1)
+        if fund is not None:
+            assert self.fund_embed is not None, "a fund input needs config.fund_features > 0"
+            assert fund.shape[-1] == self.fund_features, (
+                f"fund last dim {fund.shape[-1]} != config.fund_features {self.fund_features}"
+            )
+            fund = torch.nan_to_num(
+                fund.reshape(S, -1).to(self.fund_embed[0].weight.dtype), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            fund_tokens = self.fund_embed(fund).reshape(S, self.fund_tokens, -1)
+            k = h.shape[1] - num_patches  # CLS, scale and daily tokens
+            h = torch.cat([h[:, :k], fund_tokens, h[:, k:]], dim=1)
         h = self.dropout(h)
         for layer in self.layers:
             h = layer(h)
@@ -453,16 +481,18 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
         scale: torch.Tensor | None = None,
         readout: str | None = None,
         daily: torch.Tensor | None = None,
+        fund: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode only the real stocks: x [B, N, *extra, T, F], scale [B, N, *extra, 2F] -> [B, N, *extra, D];
-        daily [B, N, days, daily_features] only for contexts (no extra axes). ``readout`` defaults to
-        ``config.readout``."""
+        daily [B, N, days, daily_features] only for contexts (no extra axes). ``fund`` [B, N, fund_features] is
+        likewise context-only. ``readout`` defaults to ``config.readout``."""
         readout = readout or self.config.readout
         flat = x[mask]  # [S, *extra, T, F]
         extra = flat.shape[1:-2]
         flat_scale = None if scale is None else scale[mask].reshape(-1, scale.shape[-1])
         flat_daily = None if daily is None else daily[mask]
-        states = encoder(flat.reshape(-1, *flat.shape[-2:]), flat_scale, readout, flat_daily)
+        flat_fund = None if fund is None else fund[mask]
+        states = encoder(flat.reshape(-1, *flat.shape[-2:]), flat_scale, readout, flat_daily, flat_fund)
         states = states.reshape(flat.shape[0], *extra, -1)
         out = states.new_zeros(*mask.shape, *states.shape[1:])
         out[mask] = states
@@ -486,13 +516,15 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
         std: torch.Tensor | None = None,
         readout: str | None = None,
         daily: torch.Tensor | None = None,
+        fund: torch.Tensor | None = None,
     ):
         """Frozen features for transfer: (stock_states [B, N, D], market_state [B, D], peer_states [B, N, D]).
 
         ``mean`` / ``std`` [B, N, F] are the dataset's per-window normalization statistics, required with
         ``config.scale_token`` (either encoder then embeds the context's scale token). ``readout`` overrides
         ``config.readout`` (the pooler is trained on states of ``config.readout``). Panel-mixed states
-        come from ``mix``. ``daily`` [B, N, days, daily_features] is required with ``config.daily_lookback``.
+        come from ``mix``. ``daily`` [B, N, days, daily_features] is required with ``config.daily_lookback``,
+        and ``fund`` [B, N, fund_features] is required with ``config.fund_features`` (online encoder input).
         """
         encoder = self.target_encoder if use_target_encoder else self.encoder
         scale = None
@@ -500,8 +532,9 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
             assert mean is not None and std is not None, "config.scale_token needs mean and std"
             scale = scale_features(mean, std)
         assert (daily is not None) == (self.config.daily_lookback > 0), "daily bars iff config.daily_lookback"
+        assert (fund is not None) == (self.config.fund_features > 0), "fund features iff config.fund_features"
         with torch.no_grad() if self.config.freeze_encoder else nullcontext():
-            z = self._encode_panel(encoder, context, symbol_mask, scale, readout, daily)
+            z = self._encode_panel(encoder, context, symbol_mask, scale, readout, daily, fund)
         market, peers = self._pool(z, symbol_mask)
         return z, market, peers
 
@@ -740,6 +773,7 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
         mean: torch.Tensor | None = None,
         std: torch.Tensor | None = None,
         daily: torch.Tensor | None = None,
+        fund: torch.Tensor | None = None,
         timestamp: torch.Tensor | None = None,
         return_diagnostics: bool = False,
         **kwargs,
@@ -753,6 +787,8 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
                 ``config.scale_token``.
             daily: [B, N, daily_lookback, daily_features] daily bars before the decision date, for the online
                 encoder only; required with ``config.daily_lookback``.
+            fund: [B, N, fund_features] point-in-time fundamental / valuation / event features known before
+                market open of the decision date, for the online encoder only; required with ``config.fund_features``.
             timestamp: [B] decision times (YYYYMMDDHHMMSS); ``config.condition_placebo`` avoids same-date sources.
 
         Shapes:
@@ -769,7 +805,9 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
 
         # with config.context_symbols, only a subset is encoded and scored; all stocks enter the market condition
         enc_mask = mask if future is None else self._context_subset(mask)
-        z, market, peers = self.encode(context, enc_mask, mean=mean, std=std, daily=daily)  # [B,N,D], [B,D], [B,N,D]
+        z, market, peers = self.encode(
+            context, enc_mask, mean=mean, std=std, daily=daily, fund=fund
+        )  # [B,N,D], [B,D], [B,N,D]
         mixed = self.mix(z, enc_mask)  # [B, N, D]; the state the stock predictor reads
         output = QTSMFJepaOutput(
             stock_states=z,

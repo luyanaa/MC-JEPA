@@ -134,6 +134,12 @@ class QTSMFJepaConfig(PretrainedConfig):
         daily_features (`int`): features per day, ``DAILY_FEATURES``.
         daily_feature_set (`str`): which daily features the dataset builds, ``features-1`` or ``features-2``
             (``mc_jepa/datasets/daily.py``); stored here so a checkpoint's probes rebuild the same input.
+        fund_features (`int`): number of point-in-time fundamental / valuation / event features per stock per
+            decision date, looked up by ``mc_jepa/datasets/fund.py`` (the dataset needs ``data.fund_path``). 0
+            disables them. They become prefix tokens of the online encoder only (like ``daily_lookback``), so
+            the target encoder and targets never depend on fundamentals.
+        fund_tokens (`int`): number of prefix tokens ``fund_embed`` projects the ``fund_features`` vector into.
+            Must be >= 1 when ``fund_features > 0``; no position embeddings are added, so CLS stays at index 0.
     """
 
     model_type = "qtsmfjepa"
@@ -196,6 +202,8 @@ class QTSMFJepaConfig(PretrainedConfig):
         daily_patch_len=5,
         daily_features=6,
         daily_feature_set="features-1",
+        fund_features=0,
+        fund_tokens=1,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -281,6 +289,10 @@ class QTSMFJepaConfig(PretrainedConfig):
         self.daily_features = daily_features
         assert daily_feature_set in ("features-1", "features-2"), f"unknown daily_feature_set {daily_feature_set}"
         self.daily_feature_set = daily_feature_set
+        assert fund_features >= 0, f"fund_features must be >= 0, got {fund_features}"
+        assert fund_tokens >= 1 or fund_features == 0, "fund_features > 0 needs fund_tokens >= 1"
+        self.fund_features = int(fund_features)
+        self.fund_tokens = int(fund_tokens)
 
     @property
     def lookahead(self) -> int:

@@ -14,6 +14,7 @@ import torch
 from torch.utils.data import Dataset
 
 from mc_jepa.datasets.daily import DailyBars
+from mc_jepa.datasets.fund import FundFeatures
 from mc_jepa.datasets.v4.indexed_dataset import MMapIndexedDatasetV4
 
 
@@ -38,6 +39,8 @@ class CrossSectionSeriesDataset(Dataset):
         daily_dir: str | None = None,
         daily_lookback: int = 0,
         daily_feature_set: str = "features-1",
+        fund_path: str | None = None,
+        fund_columns: Sequence[str] | None = None,
     ):
         self.data = MMapIndexedDatasetV4(data_prefix)
         self.features = list(features)
@@ -52,6 +55,9 @@ class CrossSectionSeriesDataset(Dataset):
         if daily_lookback > 0:
             assert daily_dir is not None, "daily_lookback needs daily_dir"
             self.daily = DailyBars(daily_dir, self.data.symbols, daily_lookback, daily_feature_set)
+        self.fund = None
+        if fund_path is not None:
+            self.fund = FundFeatures(fund_path, self.data.symbols, fund_columns)
         timeline = self.data.timeline
         time_mask = np.ones(len(timeline), dtype=bool)
         if times_of_day is not None:
@@ -99,6 +105,8 @@ class CrossSectionSeriesDataset(Dataset):
         }
         if self.daily is not None:
             item["daily"] = torch.from_numpy(self.daily(symbol_ids, timestamp // 1_000_000))
+        if self.fund is not None:
+            item["fund"] = torch.from_numpy(self.fund(symbol_ids, timestamp // 1_000_000))
         if self.normalize:
             mean = values.mean(axis=1, keepdims=True)
             std = values.std(axis=1, keepdims=True) + 1e-5

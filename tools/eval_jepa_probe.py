@@ -531,7 +531,12 @@ def compute_embeddings(
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 scale = {"mean": batch["mean"].to(device), "std": batch["std"].to(device)}
                 daily = batch["daily"].to(device) if "daily" in batch else None  # with model.daily_lookback
-                online = model.encode(context, mask, **scale, daily=daily, **(encode_kwargs or {}))[0][:, 0]
+                fund = (
+                    batch["fund"].to(device)
+                    if "fund" in batch and getattr(model.config, "fund_features", 0) > 0
+                    else None
+                )
+                online = model.encode(context, mask, **scale, daily=daily, fund=fund, **(encode_kwargs or {}))[0][:, 0]
             out["online"].append(online.float().cpu().numpy().astype(np.float16))
         window, mean, std = context[:, 0].float(), batch["mean"][:, 0].to(device), batch["std"][:, 0].to(device)
         out["hand"].append(handcrafted(window, mean, std, dataset.features).cpu().numpy().astype(np.float32))
@@ -925,6 +930,7 @@ def embed(
         model = AutoModel.from_pretrained(checkpoint)
     model = model.to("cuda" if torch.cuda.is_available() else "cpu").eval()
     series_dataset = CrossSectionSeriesDataset if is_v4(prefix) else StockSeriesDataset
+    fund_columns = run_config.data.get("fund_columns")
     dataset = series_dataset(
         data_prefix=prefix,
         features=list(run_config.data.features),
@@ -935,6 +941,8 @@ def embed(
         daily_dir=run_config.data.get("daily_dir"),  # daily bars, as in pretraining (model.daily_lookback)
         daily_lookback=run_config.model.get("daily_lookback", 0),
         daily_feature_set=run_config.model.get("daily_feature_set", "features-1"),
+        fund_path=run_config.data.get("fund_path"),  # PIT fundamentals, as in pretraining (model.fund_features)
+        fund_columns=None if fund_columns is None else list(fund_columns),
     )
     print(f"{len(dataset)} windows")
     if panel_size is None:  # the panels the pooler / mixer saw in pretraining
