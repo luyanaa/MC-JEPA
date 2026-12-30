@@ -8,6 +8,7 @@ from mc_jepa.datasets.daily import DailyBars
 from mc_jepa.datasets.fund import FundFeatures
 from mc_jepa.datasets.interfaces import PanelSample
 from mc_jepa.datasets.v4.indexed_dataset import MMapIndexedDatasetV4
+from mc_jepa.datasets.v4.symbol_major import SymbolMajorStore
 
 
 class CrossSectionPanelDataset(Dataset):
@@ -52,6 +53,7 @@ class CrossSectionPanelDataset(Dataset):
         daily_feature_set: str = "features-1",
         fund_path: str | None = None,
         fund_columns: Sequence[str] | None = None,
+        symbol_major_dir: str | None = None,
     ):
         """
         Args:
@@ -89,6 +91,14 @@ class CrossSectionPanelDataset(Dataset):
         self.fund = None
         if fund_path is not None:
             self.fund = FundFeatures(fund_path, self.data.symbols, fund_columns)
+        self.sym_store = SymbolMajorStore(symbol_major_dir) if symbol_major_dir else None
+        self._sym_fi = (
+            [self.sym_store.feature_names.index(f) for f in self.features] if self.sym_store is not None else None
+        )
+        if self.sym_store is not None:
+            assert self.sym_store.num_symbols == self.data.num_symbols
+            assert list(self.sym_store.symbols) == list(self.data.symbols)
+        self._elig_table = None
 
         if symbols is None:
             self.symbol_mask = np.ones(self.data.num_symbols, dtype=bool)
@@ -104,8 +114,20 @@ class CrossSectionPanelDataset(Dataset):
         if end_timestamp is not None:
             time_mask &= timeline < end_timestamp
 
-        counts = self.data.count_eligible(lookback, lookahead, time_mask, self.symbol_mask, span_ratio)
-        self.time_ids = np.flatnonzero(counts >= max(min_symbols, 1))
+        if self.sym_store is not None:
+            back, ahead = self.data._spans(lookback, lookahead, span_ratio)
+            T = self.data.num_timestamps
+            cand = np.flatnonzero(time_mask)
+            cand = cand[(cand >= back - 1) & (cand + ahead + 1 <= T)]
+            elig = self.sym_store.compute_eligibility_table(
+                cand, lookback, lookahead, self.symbol_mask, span_ratio
+            )
+            keep = elig.sum(axis=1) >= max(min_symbols, 1)
+            self.time_ids = cand[keep]
+            self._elig_table = np.ascontiguousarray(elig[keep])
+        else:
+            counts = self.data.count_eligible(lookback, lookahead, time_mask, self.symbol_mask, span_ratio)
+            self.time_ids = np.flatnonzero(counts >= max(min_symbols, 1))
 
     def __len__(self) -> int:
         return len(self.time_ids)
@@ -123,13 +145,22 @@ class CrossSectionPanelDataset(Dataset):
     def __getitem__(self, idx: int) -> PanelSample:
         time_id = int(self.time_ids[idx])
         args = (self.lookback, self.lookahead)
-        symbol_ids = self.data.eligible_symbols(time_id, *args, self.symbol_mask, self.span_ratio)
-        symbol_ids = self._subsample(time_id, symbol_ids)
-        panel = self.data.read_panel(time_id, symbol_ids, *args, self.features, self.span_ratio)
-        values = panel.values  # [N, lookback + lookahead, F]
+        if self.sym_store is not None:
+            symbol_ids = np.flatnonzero(self._elig_table[idx])
+            symbol_ids = self._subsample(time_id, symbol_ids)
+            values = self.sym_store.read_panel(
+                time_id, symbol_ids, self.lookback, self.lookahead, self._sym_fi, self.span_ratio
+            )
+            timestamp = int(self.data.timeline[time_id])
+        else:
+            symbol_ids = self.data.eligible_symbols(time_id, *args, self.symbol_mask, self.span_ratio)
+            symbol_ids = self._subsample(time_id, symbol_ids)
+            panel = self.data.read_panel(time_id, symbol_ids, *args, self.features, self.span_ratio)
+            values = panel.values  # [N, lookback + lookahead, F]
+            timestamp = panel.timestamp
         sample: PanelSample = {
-            "symbol_ids": torch.from_numpy(panel.symbol_ids),
-            "timestamp": torch.tensor(panel.timestamp, dtype=torch.long),
+            "symbol_ids": torch.from_numpy(np.asarray(symbol_ids, dtype=np.int64)),
+            "timestamp": torch.tensor(timestamp, dtype=torch.long),
         }
         if self.daily is not None:
             sample["daily"] = torch.from_numpy(self.daily(panel.symbol_ids, int(panel.timestamp) // 1_000_000))

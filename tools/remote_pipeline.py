@@ -116,6 +116,7 @@ def _populate_arm_meta(arms: list[str], runs_dir: Path, sync_dir: Path) -> dict[
 @click.option("--extra-override", multiple=True, help="extra Hydra override(s) for training, repeatable (e.g. model.hidden_size=64)")
 @click.option("--allow-cpu", is_flag=True, help="allow CPU training via gloo (smoke tests / debugging only)")
 @click.option("--package-dir", type=click.Path(file_okay=False, path_type=Path), help="extra dir (e.g. Drive) to copy artifacts")
+@click.option("--alpha158-workers", default=2, type=int, show_default=True, help="parallel workers for symbol-major Alpha158")
 def main(
     stages: str,
     repo_dir: Path,
@@ -140,6 +141,7 @@ def main(
     extra_override: tuple[str, ...],
     allow_cpu: bool,
     package_dir: Path | None,
+    alpha158_workers: int,
 ):
     repo_dir = repo_dir.resolve()
     d_def, r_def, s_def = default_dirs()
@@ -153,6 +155,8 @@ def main(
     probe_dir = data_dir / "probe"
     labels_path = probe_dir / "labels.parquet"
     alpha_path = probe_dir / "alpha158.npz"
+    mirror_dir = data_dir / "symmajor"
+    has_mirror = (mirror_dir / "mirror_meta.json").exists()
     has_cuda = torch.cuda.is_available()
     nproc_eff = nproc or ((torch.cuda.device_count() or 1) if has_cuda else 1)
 
@@ -183,28 +187,46 @@ def main(
             cmd += ["--max-symbols", str(max_symbols)]
         run_cmd(cmd, cwd=repo_dir, log_path=data_dir / "build_v4.log")
 
-    if "labels" in stage_set:
-        cmd = [
-            sys.executable, "-m", "tools.eval_jepa_probe", "labels",
-            "--prefix", mmap_prefix, "--out", str(labels_path),
-        ]
-        if index_closes:
-            cmd += ["--index-closes", index_closes]
-        run_cmd(cmd, cwd=repo_dir, log_path=probe_dir / "labels.log")
-
-    if "alpha158" in stage_set:
+    if "mirror" in stage_set:
         run_cmd(
             [
+                sys.executable, "-m", "tools.build_symbol_major_mirror",
+                "--prefix", mmap_prefix, "--out-dir", str(mirror_dir),
+            ],
+            cwd=repo_dir,
+            log_path=data_dir / "build_mirror.log",
+        )
+        has_mirror = (mirror_dir / "mirror_meta.json").exists()
+
+    if "labels" in stage_set:
+        if labels_path.exists() and labels_path.stat().st_size > 0:
+            print(f"[labels] {labels_path} already exists ({labels_path.stat().st_size} bytes); skipping", flush=True)
+        else:
+            cmd = [
+                sys.executable, "-m", "tools.eval_jepa_probe", "labels",
+                "--prefix", mmap_prefix, "--out", str(labels_path),
+            ]
+            if index_closes:
+                cmd += ["--index-closes", index_closes]
+            run_cmd(cmd, cwd=repo_dir, log_path=probe_dir / "labels.log")
+
+    if "alpha158" in stage_set:
+        if alpha_path.exists() and alpha_path.stat().st_size > 0:
+            print(f"[alpha158] {alpha_path} already exists; skipping", flush=True)
+        else:
+            cmd = [
                 sys.executable, "-m", "tools.eval_jepa_probe", "alpha158",
                 "--prefix", mmap_prefix, "--out", str(alpha_path),
                 "--start", str(probe_start), "--end", str(probe_end),
-            ],
-            cwd=repo_dir,
-            log_path=probe_dir / "alpha158.log",
-        )
+            ]
+            if has_mirror:
+                cmd += ["--symbol-major-dir", str(mirror_dir), "--num-workers", str(alpha158_workers)]
+            run_cmd(cmd, cwd=repo_dir, log_path=probe_dir / "alpha158.log")
 
     arm_list = [a.strip() for a in arms.split(",") if a.strip()]
     extra_overrides = list(extra_override)
+    if has_mirror and not any(o.startswith("data.symbol_major_dir=") for o in extra_overrides):
+        extra_overrides.append(f"data.symbol_major_dir={mirror_dir}")
     if allow_cpu or not has_cuda:
         if not allow_cpu and not has_cuda and "train" in stage_set:
             raise click.ClickException("No CUDA GPU found and --allow-cpu not set")

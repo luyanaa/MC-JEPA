@@ -214,6 +214,7 @@ class PanelJepaTrainer:
             seed=data.seed,
             normalize=True,
             warmup=data.mmap_warmup,
+            symbol_major_dir=split.get("symbol_major_dir") or data.get("symbol_major_dir"),
             **daily,
             **fund,
         )

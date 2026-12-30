@@ -261,9 +261,47 @@ def normalize(x: np.ndarray, fit: np.ndarray, clip: float = 3.0) -> np.ndarray:
     return x
 
 
+_SM_CTX: dict = {}
+
+
+def _sm_worker_init(symbol_major_dir: str) -> None:
+    _SM_CTX["ohlcv"] = np.load(str(Path(symbol_major_dir) / "ohlcv.npy"), mmap_mode="r")
+    _SM_CTX["valid"] = np.load(str(Path(symbol_major_dir) / "valid.npy"), mmap_mode="r")
+    _SM_CTX["timeline"] = np.load(str(Path(symbol_major_dir) / "timeline.npy"), mmap_mode="r")
+
+
+def _sm_worker_one(job: tuple) -> tuple[int, int] | None:
+    """Compute Alpha158 for one symbol from its contiguous mirror row and write part .npy files."""
+    sid, start, end, history, tmp_dir_s, sym_str, sym_width, fidx = job
+    ohlcv, valid_mm, timeline = _SM_CTX["ohlcv"], _SM_CTX["valid"], _SM_CTX["timeline"]
+    vrow = np.asarray(valid_mm[sid]) != 0  # contiguous [T] uint8 row
+    if int(vrow.sum()) < 2:
+        return None
+    # contiguous row slice [T, F] (one ~12.8 MB linear read), then select valid minutes
+    mat_sm = np.asarray(ohlcv[sid][vrow], dtype=np.float64)
+    mat = mat_sm[:, list(fidx)] if list(fidx) != [0, 1, 2, 3, 4] else mat_sm
+    date = np.asarray(timeline[vrow], dtype=np.int64) // 1_000_000
+    d_int, b_dict = bars_from_1min(date, mat)
+    keep = (d_int >= start) & (d_int < end)
+    if not keep.any():
+        return None
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        x = features(b_dict, history)
+    d_arr = d_int[keep].astype(np.int32)
+    x_arr = x[keep]
+    tmp_dir = Path(tmp_dir_s)
+    sym_arr = np.full(len(d_arr), sym_str, dtype=f"<U{sym_width}")
+    np.save(tmp_dir / f"sym_{sid}.npy", sym_arr)
+    np.save(tmp_dir / f"date_{sid}.npy", d_arr)
+    np.save(tmp_dir / f"x_{sid}.npy", x_arr)
+    return sid, len(d_arr)
+
+
 def compute_streaming(
     prefix: str, start: int, end: int, history: int | None = None, work_dir: str | Path | None = None,
     chunk_symbols: int = 32, slice_t: int = 16384, progress: bool = True,
+    symbol_major_dir: str | Path | None = None, num_workers: int = 1,
 ) -> tuple[dict[str, np.ndarray], Path]:
     """Memmap-backed raw Alpha158 for v3 or v4 mmap prefixes, with bounded RAM.
 
@@ -326,28 +364,65 @@ def compute_streaming(
 
         sym_parts, date_parts, x_parts = [], [], []
         total = 0
-        it = range(0, data.num_symbols, chunk_symbols)
-        if progress:
-            it = tqdm(it, desc="alpha158")
-        for s0 in it:
-            for sid in range(s0, min(s0 + chunk_symbols, data.num_symbols)):
-                res = _iter_one(sid)
-                if res is None:
-                    continue
-                s, d_arr, x_arr = res
-                sym_arr = np.full(len(d_arr), str(symbols_list[s]), dtype=f"<U{sym_width}")
-                # write per-symbol blocks directly as small npy part files (keeps Python list RAM minimal)
-                p_sym = tmp_dir / f"sym_{s}.npy"
-                p_date = tmp_dir / f"date_{s}.npy"
-                p_x = tmp_dir / f"x_{s}.npy"
-                np.save(p_sym, sym_arr)
-                np.save(p_date, d_arr)
-                np.save(p_x, x_arr)
-                sym_parts.append(p_sym)
-                date_parts.append(p_date)
-                x_parts.append(p_x)
-                total += len(d_arr)
-                del sym_arr, d_arr, x_arr
+        if symbol_major_dir is not None:
+
+            from mc_jepa.datasets.v4.symbol_major import SymbolMajorStore
+
+            store = SymbolMajorStore(symbol_major_dir)
+            assert list(store.symbols) == list(symbols_list), "symbol-major mirror symbol order differs from v4"
+            sm_names = store.feature_names
+            fidx = [sm_names.index(n) for n in cols_o]
+            jobs = [
+                (sid, start, end, history, str(tmp_dir), str(symbols_list[sid]), sym_width, fidx)
+                for sid in range(data.num_symbols)
+            ]
+            if num_workers and num_workers > 1:
+                with Pool(processes=num_workers, initializer=_sm_worker_init, initargs=(str(symbol_major_dir),)) as pool:
+                    results = pool.imap(_sm_worker_one, iter(jobs), chunksize=2)
+                    if progress:
+                        results = tqdm(results, total=len(jobs), desc="alpha158(sm)")
+                    for res in results:
+                        if res is None:
+                            continue
+                        s, cnt = res
+                        sym_parts.append(tmp_dir / f"sym_{s}.npy")
+                        date_parts.append(tmp_dir / f"date_{s}.npy")
+                        x_parts.append(tmp_dir / f"x_{s}.npy")
+                        total += cnt
+            else:
+                _sm_worker_init(str(symbol_major_dir))
+                for res in (jobs if not progress else tqdm(jobs, total=len(jobs), desc="alpha158(sm)")):
+                    out = _sm_worker_one(res)
+                    if out is None:
+                        continue
+                    s, cnt = out
+                    sym_parts.append(tmp_dir / f"sym_{s}.npy")
+                    date_parts.append(tmp_dir / f"date_{s}.npy")
+                    x_parts.append(tmp_dir / f"x_{s}.npy")
+                    total += cnt
+        else:
+            it = range(0, data.num_symbols, chunk_symbols)
+            if progress:
+                it = tqdm(it, desc="alpha158")
+            for s0 in it:
+                for sid in range(s0, min(s0 + chunk_symbols, data.num_symbols)):
+                    res = _iter_one(sid)
+                    if res is None:
+                        continue
+                    s, d_arr, x_arr = res
+                    sym_arr = np.full(len(d_arr), str(symbols_list[s]), dtype=f"<U{sym_width}")
+                    # write per-symbol blocks directly as small npy part files (keeps Python list RAM minimal)
+                    p_sym = tmp_dir / f"sym_{s}.npy"
+                    p_date = tmp_dir / f"date_{s}.npy"
+                    p_x = tmp_dir / f"x_{s}.npy"
+                    np.save(p_sym, sym_arr)
+                    np.save(p_date, d_arr)
+                    np.save(p_x, x_arr)
+                    sym_parts.append(p_sym)
+                    date_parts.append(p_date)
+                    x_parts.append(p_x)
+                    total += len(d_arr)
+                    del sym_arr, d_arr, x_arr
 
         if total == 0:
             raise ValueError(f"no Alpha158 rows in [{start}, {end})")

@@ -1359,14 +1359,17 @@ def window_features(prefix, lookback, out: Path, bar_features, start, end, batch
 @click.option("--out", required=True, type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--start", default=20190101, show_default=True, help="first decision date (YYYYMMDD)")
 @click.option("--end", default=TEST_END, show_default=True, help="decision dates before this (YYYYMMDD)")
-@click.option("--num-workers", default=16, show_default=True, help="unused in streaming mode (kept for CLI compat)")
+@click.option("--num-workers", default=16, show_default=True, help="parallel symbol workers (symbol-major mode)")
+@click.option("--symbol-major-dir", default=None, help="optional symbol-major mirror dir (fast contiguous reads)")
 @click.option("--history", type=int, default=None, help="trading days each row sees (4 = 960 bars); all if unset")
-def alpha158_features(prefix, out: Path, start, end, num_workers, history):
+def alpha158_features(prefix, out: Path, start, end, num_workers, symbol_major_dir, history):
     """Qlib Alpha158 of every (symbol, trading day), robust-normalized on probe-train (streaming, v3 or v4)."""
     import shutil
 
-    del num_workers
-    arrays, tmp_dir = alpha158.compute_streaming(prefix, start, end, history, work_dir=out.parent)
+    arrays, tmp_dir = alpha158.compute_streaming(
+        prefix, start, end, history, work_dir=out.parent,
+        symbol_major_dir=symbol_major_dir, num_workers=num_workers if symbol_major_dir else 1,
+    )
     try:
         fit = (arrays["date"] >= start) & (arrays["date"] < EVAL_START)
         alpha158.normalize_streaming(arrays["alpha158"], fit)

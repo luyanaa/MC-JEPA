@@ -14,6 +14,7 @@ data:
     131000, 132000, 133000, 134000, 135000, 140000, 141000, 142000, 143000, 144000, 145000, 150000,
   ]
   mmap_warmup: false
+  symbol_major_dir: null   # optional symbol-major contiguous mirror dir (tools/build_symbol_major_mirror.py)
   daily_dir: null
   fund_path: null
   fund_columns: null

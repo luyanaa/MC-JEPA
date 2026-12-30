@@ -23,6 +23,7 @@ data:
   min_symbols: 50
   span_ratio: 1.0
   mmap_warmup: false
+  symbol_major_dir: null   # optional symbol-major contiguous mirror dir (tools/build_symbol_major_mirror.py)
   daily_dir: null
   fund_path: null            # REQUIRED when model.fund_features > 0: /abs/path/fund_table.parquet
   fund_columns: null
