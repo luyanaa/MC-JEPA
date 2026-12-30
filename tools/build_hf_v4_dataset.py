@@ -75,6 +75,12 @@ TOD_LUT = np.full(200_000, -1, dtype=np.int32)
 TOD_LUT[CANONICAL_TODS] = np.arange(len(CANONICAL_TODS))
 
 
+def _atomic_json(path: Path, obj: dict) -> None:
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2))
+    os.replace(tmp, path)
+
+
 def civil_date_int(days_since_epoch: np.ndarray) -> np.ndarray:
     """Vectorized civil YYYYMMDD from days since 1970-01-01 (Hinnant's algorithm, exact for all modern dates)."""
     z = days_since_epoch.astype(np.int64) + 719468
@@ -232,11 +238,6 @@ def main(
     sig = f"{len(symbols)}:{len(timeline)}:{start}:{end}:{exchanges}"
     D, S, T, B = len(dates), len(symbols), len(timeline), block_size
     align = lambda n: (n + 4095) // 4096 * 4096  # noqa: E731
-
-    def _atomic_json(path: Path, obj: dict) -> None:
-        tmp = Path(str(path) + ".tmp")
-        tmp.write_text(json.dumps(obj, indent=2))
-        os.replace(tmp, path)
 
     progress = json.loads(progress_path.read_text()) if progress_path.exists() else {}
     if progress and progress.get("sig") != sig:
