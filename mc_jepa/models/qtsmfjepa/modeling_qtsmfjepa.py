@@ -532,7 +532,10 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
             assert mean is not None and std is not None, "config.scale_token needs mean and std"
             scale = scale_features(mean, std)
         assert (daily is not None) == (self.config.daily_lookback > 0), "daily bars iff config.daily_lookback"
-        assert (fund is not None) == (self.config.fund_features > 0), "fund features iff config.fund_features"
+        if use_target_encoder:
+            assert fund is None, "target encoder never takes fund features"
+        else:
+            assert (fund is not None) == (self.config.fund_features > 0), "fund features iff config.fund_features"
         with torch.no_grad() if self.config.freeze_encoder else nullcontext():
             z = self._encode_panel(encoder, context, symbol_mask, scale, readout, daily, fund)
         market, peers = self._pool(z, symbol_mask)
