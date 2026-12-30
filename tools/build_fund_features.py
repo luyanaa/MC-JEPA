@@ -438,7 +438,8 @@ def main(prefix, snapshots, events, feature_cols, announce_date_col, announce_dt
         aligned = df_idx.reindex(emb_keys)
         npz_path = Path(extra_npz) if extra_npz else (out_dir / "fund_extra.npz")
         arrays = {
-            "symbol": np.asarray(aligned.index.get_level_values(0)),
+            # Fixed-width unicode dtype (never object): official `probe` loads --extra with allow_pickle=False.
+            "symbol": np.asarray(aligned.index.get_level_values(0), dtype=np.str_),
             "date": np.asarray(aligned.index.get_level_values(1), dtype=np.int32),
             "fund": aligned[feature_columns].to_numpy(dtype=np.float32),
         }
