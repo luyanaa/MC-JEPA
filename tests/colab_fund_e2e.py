@@ -254,7 +254,7 @@ def build_pit_features(v3_prefix: str, symbols: list[str], results: dict) -> tup
     for s_idx, sym in enumerate(symbols):
         ind = industries[s_idx % len(industries)]
         for k in range(5, len(cal), 20):
-            if s_idx >= 62 and quiet_start - 15 <= k <= quiet_start + 25:
+            if s_idx >= len(symbols) - 2 and quiet_start - 15 <= k <= quiet_start + 25:
                 continue  # ensure no competing snapshot inside the boundary window
             r = {
                 "symbol": sym, "ann_date": int(cal[k]), "ann_dt": np.nan,
@@ -271,7 +271,7 @@ def build_pit_features(v3_prefix: str, symbols: list[str], results: dict) -> tup
     target_d = 20220401
     assert target_d in set(cal.tolist())
     next_d = int(cal[int(np.searchsorted(cal, target_d)) + 1])
-    for s_idx, ann_time in ((62, 20220401090000.0), (63, 20220401091500.0)):
+    for s_idx, ann_time in ((len(symbols) - 2, 20220401090000.0), (len(symbols) - 1, 20220401091500.0)):
         rows.append({
             "symbol": symbols[s_idx], "ann_date": 20220401, "ann_dt": ann_time,
             "ep": 9.99, "bp": 1.5, "roe": 0.2, "rev_yoy": 0.3, "industry": industries[s_idx % 3],
@@ -317,7 +317,7 @@ def build_pit_features(v3_prefix: str, symbols: list[str], results: dict) -> tup
 
     # Verify end-to-end strict 09:15 cutoff through missing indicators on the exact parquet rows.
     t_idx = table.set_index(["symbol", "date"])
-    s62, s63 = symbols[62], symbols[63]
+    s62, s63 = symbols[len(symbols) - 2], symbols[len(symbols) - 1]
     miss62_d0 = float(t_idx.loc[(s62, target_d), "ep_missing"])
     miss63_d0 = float(t_idx.loc[(s63, target_d), "ep_missing"])
     miss63_d1 = float(t_idx.loc[(s63, next_d), "ep_missing"])
@@ -328,7 +328,7 @@ def build_pit_features(v3_prefix: str, symbols: list[str], results: dict) -> tup
     # FundFeatures lookup correctness + column order + out-of-range zero fill.
     ff = FundFeatures(str(out_dir / "fund_table.parquet"), symbols)
     assert ff.num_features == n_feat and ff.feature_columns == cols
-    arr = ff(np.array([0, 1, 62]), target_d)
+    arr = ff(np.array([0, 1, len(symbols) - 2]), target_d)
     assert arr.shape == (3, n_feat) and np.isfinite(arr).all()
     rev = FundFeatures(str(out_dir / "fund_table.parquet"), symbols, fund_columns=list(reversed(cols)))
     assert np.allclose(rev(np.array([0, 1]), target_d), arr[:2, ::-1], atol=1e-6)
