@@ -131,7 +131,8 @@ to disk and scatters directly into an `OutOfCoreV4Writer` mmap:
   and `DailyBars`); no adjustment-factor requests are needed.
 - Writes `--daily-dir` (`dates.npy`, `symbols.npy`, `ohlcv.npy` compatible with `DailyBars`) and `universe.csv`, and saves
   `*.build_progress.json` per batch. If a restart finds the progress file but a missing/mismatched `.bin.tmp`, it safely
-  restarts from batch 0 instead of skipping empty grids. Default 2015-01-01..2025-12-31 SH+SZ is ~5,468 symbols and ~69 GiB.
+  restarts from batch 0 instead of skipping empty grids. Default 2015-01-01..2025-12-31 SH+SZ is ~5,415 symbols (2,674
+  trading days, 641,760 bars) and ~68 GiB logical `.bin` size (sparse pre-sized file).
 
 ```bash
 PYTHONPATH=. python -m tools.build_hf_v4_dataset \
@@ -171,6 +172,12 @@ checkpoint and can upload it into a fresh VM's `sync_dir` for seamless resume:
 python tools/colab_pull.py loop --session mcjepa --arm mc-jepa --backup-root ./colab_backups --interval-sec 1800
 python tools/colab_pull.py restore --session mcjepa-new --arm mc-jepa --backup-root ./colab_backups \
     --sync-root /content/mcjepa_sync --backup-session mcjepa
+# If a sandbox prevents reading ~/.ssh/id_ed25519, generate a temporary key and export COLAB_SSH_KEY=/path/to/key.
+# Note: Colab allows only ONE concurrent `colab ssh` session per runtime (HTTP 429 otherwise), so avoid running a
+# backup loop simultaneously with a long interactive `ssh` job (or use `colab exec` for quick inspection).
+# Also: on standard Colab tiers only T4 may be allocatable (L4/A100 can return HTTP 503). On T4 with 2 vCPUs,
+# paper MC-JEPA at batch 128 / micro 16 ran ~4.2 s/step (~23 h for 20k steps; plan multi-session resume via backups).
+# Streaming Alpha158 on v4 uses boolean `data.valid()` (never uint8 fancy indexing) and matches v3 row-for-row.
 ```
 
 Notebooks:
@@ -189,9 +196,9 @@ Pure stdlib `unittest` suites in `tests/test_p0_*.py` run offline on CPU:
 PYTHONPATH=. python -m unittest discover -s tests -p "test_p0_*.py" -v
 ```
 
-They cover out-of-core v4 byte parity, v3/v4 window & label parity with halts and corporate actions, mocked HF builds and
-resume guards, Polars chunk conversion, placebo never-self and micro>=2 guards, purged splits, and exact cross-epoch trainer
-resume (`gloo`) including `sync_dir` pull-back and pruning.
+They cover out-of-core v4 byte parity, v3/v4 window, label and streaming Alpha158 parity with halts and corporate actions,
+mocked HF builds and resume guards, Polars chunk conversion, placebo never-self and micro>=2 guards, purged splits, and
+exact cross-epoch trainer resume (`gloo`) including `sync_dir` pull-back and pruning (16 tests total).
 
 ### Evaluate
 
