@@ -1,0 +1,127 @@
+# Canonical 1/4: Per-asset JEPA baseline (paper Sec. 3.1, Appendix C).
+# One sample is one independent (stock, decision time) window: 1024 windows per optimizer step.
+# Works with BOTH v3 (`StockSeriesDataset`) and v4 (`StockSeriesDatasetV4`, selected automatically from prefix).
+# Launch (1 GPU Colab/Kaggle): torchrun --nproc_per_node=1 -m mc_jepa.trainer.panel_jepa_trainer --config-name=jepa-series-10m data.train.prefix=/abs/mmap-v4 trainer.default_local_dir=/abs/runs/series-jepa trainer.sync_dir=/abs/drive/series-jepa trainer.resume_from_checkpoint=auto
+timestamp: null
+
+data:
+  format: series
+  seed: 666
+  features: [open, high, low, close, volume]
+  lookback: 960
+  times_of_day: [
+    94000, 95000, 100000, 101000, 102000, 103000, 104000, 105000, 110000, 111000, 112000, 113000,
+    131000, 132000, 133000, 134000, 135000, 140000, 141000, 142000, 143000, 144000, 145000, 150000,
+  ]
+  mmap_warmup: false
+  daily_dir: null
+  fund_path: null
+  fund_columns: null
+  num_workers: 2            # Colab has 2 vCPUs; raise on larger machines
+  train:
+    prefix: /path/to/mmap-v4/1min/all-ohlcv
+    start_timestamp: null
+    end_timestamp: 20220701000000   # pretraining strictly before 2022-07-01
+    symbols: null
+    num_samples: null
+  val:
+    prefix: ${data.train.prefix}
+    start_timestamp: 20220711000000 # embargo >= lookahead (269 bars) after train end
+    end_timestamp: 20230101000000
+    times_of_day: [100000, 103000, 110000, 113000, 133000, 140000, 143000, 150000]
+    symbols: null
+    num_samples: 16384
+  train_batch_size: 1024    # 1024 independent windows / step across ranks
+  micro_batch_size_per_gpu: 128  # divisible with world_size 1/2/4/8 (grad_accum = 8 on 1 GPU)
+  total_training_steps: 20000
+
+optim:
+  type: adamw
+  lr: 3e-4
+  min_lr_ratio: 0.0
+  betas: [0.9, 0.95]
+  weight_decay: 0.05
+  warmup_steps_ratio: null
+  warmup_steps: 1000
+  clip_grad: 1.0
+  lr_scheduler: cosine
+
+model:
+  name: qtsmfjepa
+  in_features: null
+  patch_len: 10
+  max_patches: 96
+  input_clip: 10.0
+  readout: cls
+  hidden_size: 256
+  num_hidden_layers: 12
+  num_attention_heads: 8
+  intermediate_size: 1024
+  hidden_act: gelu
+  hidden_dropout_prob: 0.0
+  attention_probs_dropout_prob: 0.0
+  layer_norm_eps: 1e-6
+  initializer_range: 0.02
+  num_market_tokens: 4
+  panel_mlp_layers: 2
+  predictor_layers: 2
+  horizons: [1, 60, 240]
+  target_block_len: 30
+  target_mode: single
+  use_peer_context: false
+  market_loss_weight: 1.0
+  stock_loss_weight: 1.0
+  loss_stats_momentum: 0.99
+  ema_momentum: 0.996
+  ema_momentum_end: 1.0
+  scale_token: false
+  target_scale: block
+  scale_aux_weight: 0.0
+  target_window: block
+  target_norm: context
+  market_condition: none    # unconditional Per-asset JEPA
+  condition_weight: 0.0
+  condition_dim: 1
+  stacked_linear_act: false
+  condition_predictor: factor
+  factor_stop_base: false
+  factor_loadings: mlp
+  condition_heads: 4
+  condition_query: state
+  condition_ramp_start: 0
+  condition_ramp_steps: 0
+  condition_placebo: false
+  contrastive_weight: 0.0
+  contrastive_temperature: 0.1
+  contrastive_neighbors: 0
+  peer_predict_weight: 0.0
+  sigreg_weight: 0.0
+  sigreg_slices: 256
+  context_symbols: 0        # series panels have 1 stock; all 1 stock is encoded
+  panel_mixer_layers: 0
+  freeze_encoder: false
+  enable_gradient_checkpointing: false
+  daily_lookback: 0
+  daily_patch_len: 5
+  daily_features: 6
+  daily_feature_set: features-1
+
+trainer:
+  default_local_dir: null
+  model_path: null
+  init_encoder_from: null
+  init_model_from: null
+  resume_from_checkpoint: null  # auto | latest | path/to/global_step_N
+  sync_dir: null                # persistent mirror (Google Drive / Kaggle working dir)
+  save_total_limit: 3           # local checkpoints kept
+  sync_total_limit: 4           # synced checkpoints kept
+  save_time_interval_sec: 1800  # wall-clock checkpoint guard for Colab preemption
+  project_name: jepa-series-10m
+  experiment_name: null
+  logger: ["console", "tensorboard"]
+  seed: ${data.seed}
+  bf16: true
+  allow_cpu: false          # true only for CPU smoke tests (uses gloo instead of nccl)
+  save_freq: 1000
+  test_freq: 1000
+  diag_freq: 50

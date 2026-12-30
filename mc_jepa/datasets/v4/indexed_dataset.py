@@ -24,6 +24,7 @@ The header JSON holds the block size, symbol names, per-feature dtype and byte o
 metadata.
 """
 
+import gc
 import json
 import math
 import os
@@ -31,6 +32,7 @@ import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -462,3 +464,164 @@ class MMapIndexedDatasetV4:
                 grid = self.grid(name, t0, t1, symbol_ids)
                 values[:, :, j] = grid if select is None else grid[select].reshape(len(symbol_ids), -1)
         return Panel(time_id=time_id, timestamp=int(self.timeline[time_id]), symbol_ids=symbol_ids, values=values)
+
+
+class OutOfCoreV4Writer:
+    """Out-of-core v4 dataset writer: file-backed ``np.memmap`` grids instead of full RAM arrays.
+
+    ``MMapIndexedDatasetV4Builder.new_grid`` allocates ``[K, S, B]`` in RAM (~13 GiB per float32 feature for full
+    2015-2025 A-share 1-min data), which exceeds Colab's 12.7 GiB RAM. This writer pre-sizes ``{prefix}.bin.tmp``
+    as a sparse file with 4 KiB-aligned grids at the exact offsets ``MMapIndexedDatasetV4`` expects and maps one
+    grid at a time, scattering per-batch cell indices straight to the OS page cache.
+
+    Usage::
+
+        with OutOfCoreV4Writer(prefix, symbols, timeline, features, block_size=64) as w:
+            with w.open_grid("valid") as grid:
+                flat = grid.reshape(-1)
+                for cells, _ in batches:
+                    flat[cells] = 1
+            for name in features:
+                with w.open_grid(name) as grid:
+                    flat = grid.reshape(-1)
+                    for cells, values in batches:
+                        flat[cells] = cast_checked(name, values, grid.dtype)
+            w.finalize(metadata={"time_interval": 1})
+    """
+
+    def __init__(
+        self,
+        prefix: str,
+        symbols: Sequence[str],
+        timeline: np.ndarray,
+        features: dict[str, Any],
+        block_size: int = 64,
+        resume: bool = False,
+    ):
+        timeline = np.asarray(timeline, dtype=np.int64)
+        if len(timeline) == 0 or np.any(np.diff(timeline) <= 0):
+            raise ValueError("timeline must be non-empty and strictly increasing")
+        if len(set(symbols)) != len(symbols):
+            raise ValueError("duplicate symbol names")
+        assert block_size >= 1
+        self._prefix = prefix
+        self.symbols = list(symbols)
+        self.timeline = timeline
+        self.block_size = block_size
+        self.num_blocks = -(-len(timeline) // block_size)
+        self.grid_shape = (self.num_blocks, len(self.symbols), block_size)
+        for name, dtype in features.items():
+            if name == VALID:
+                raise ValueError(f"{VALID} is reserved")
+            if np.dtype(dtype) not in SUPPORTED_DTYPES:
+                raise ValueError(f"unsupported dtype {dtype} for feature {name!r}")
+
+        self._valid_offset = 0
+        offset = _align(int(np.prod(self.grid_shape)))
+        self._offsets: dict[str, tuple[np.dtype, int]] = {VALID: (np.dtype(np.uint8), 0)}
+        for name, dtype in features.items():
+            dt = np.dtype(dtype)
+            self._offsets[name] = (dt, offset)
+            offset += _align(int(np.prod(self.grid_shape)) * dt.itemsize)
+        self._total_nbytes = offset
+        self._features = [{"name": n, "dtype": np.dtype(features[n]).name, "offset": self._offsets[n][1]} for n in features]
+        Path(os.path.dirname(os.path.abspath(prefix))).mkdir(parents=True, exist_ok=True)
+        self._tmp_bin = self._tmp_path(data_file_path(prefix))
+        if resume and os.path.exists(self._tmp_bin) and os.path.getsize(self._tmp_bin) == self._total_nbytes:
+            pass  # keep already-scattered symbol batches; writer skips completed batches via its progress file
+        else:
+            with open(self._tmp_bin, "wb") as f:
+                f.truncate(self._total_nbytes)  # sparse: unwritten holes read as 0 without allocating blocks
+        self._closed = False
+
+    @staticmethod
+    def _tmp_path(path: str) -> str:
+        return path + ".tmp"
+
+    @property
+    def cell_count(self) -> int:
+        return int(np.prod(self.grid_shape))
+
+    def cell_index(self, time_ids: np.ndarray, symbol_ids: np.ndarray) -> np.ndarray:
+        time_ids = np.asarray(time_ids, dtype=np.int64)
+        symbol_ids = np.asarray(symbol_ids, dtype=np.int64)
+        block, pos = np.divmod(time_ids, self.block_size)
+        return (block * len(self.symbols) + symbol_ids) * self.block_size + pos
+
+    def grid_nbytes(self, dtype) -> int:
+        return int(np.prod(self.grid_shape)) * np.dtype(dtype).itemsize
+
+    def open_grid(self, name: str):
+        """Context manager yielding a read/write ``np.memmap`` of shape ``grid_shape`` for ``name`` (or 'valid')."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _ctx():
+            dtype, offset = self._offsets[name]
+            mm = np.memmap(self._tmp_bin, dtype=dtype, mode="r+", offset=offset, shape=self.grid_shape)
+            try:
+                yield mm
+            finally:
+                mm.flush()
+                del mm
+                gc.collect()
+
+        return _ctx()
+
+    def open_many(self, names: list[str]):
+        """Context manager yielding ``{name: grid_memmap}`` for several grids at once (single-pass scattering)."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _ctx():
+            mms = {}
+            try:
+                for name in names:
+                    dtype, offset = self._offsets[name]
+                    mms[name] = np.memmap(self._tmp_bin, dtype=dtype, mode="r+", offset=offset, shape=self.grid_shape)
+                yield mms
+            finally:
+                for mm in mms.values():
+                    mm.flush()
+                mms.clear()
+                gc.collect()
+
+        return _ctx()
+
+    def finalize(self, metadata: dict[str, Any] | None = None) -> None:
+        if self._closed:
+            return
+        gc.collect()
+        header = {
+            "version": VERSION,
+            "block_size": self.block_size,
+            "num_timestamps": len(self.timeline),
+            "symbols": self.symbols,
+            "valid_offset": self._valid_offset,
+            "features": self._features,
+            "metadata": metadata or {},
+        }
+        header_bytes = json.dumps(header).encode("utf-8")
+        index_path = index_file_path(self._prefix)
+        with open(self._tmp_path(index_path), "wb") as f:
+            f.write(MAGIC)
+            f.write(struct.pack("<Q", len(header_bytes)))
+            f.write(header_bytes)
+            f.seek(_align(len(MAGIC) + 8 + len(header_bytes)))
+            f.write(self.timeline.tobytes())
+        os.replace(self._tmp_bin, data_file_path(self._prefix))
+        os.replace(self._tmp_path(index_path), index_path)
+        self._closed = True
+
+    def abort(self) -> None:
+        for p in (self._tmp_bin, self._tmp_path(index_file_path(self._prefix))):
+            if os.path.exists(p):
+                os.remove(p)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None and not self._closed:
+            self.abort()
+        self._closed = True

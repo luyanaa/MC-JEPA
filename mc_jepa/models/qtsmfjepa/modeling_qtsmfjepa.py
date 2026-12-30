@@ -52,6 +52,7 @@ the loss reads as ~(1 - R^2), and neither the common nor the residual target dom
 
 import copy
 import math
+import random
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional
@@ -649,22 +650,56 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
         return ((loo - mean) / scale) * (n > 1)
 
     @staticmethod
-    def _placebo_source(timestamp: torch.Tensor | None, B: int, device: torch.device) -> tuple[torch.Tensor, float]:
-        """Panel whose market target each panel gets under ``config.condition_placebo`` [B]: a random derangement of
-        the micro-batch, redrawn up to 8 times for panels that drew their own date (timestamp YYYYMMDDHHMMSS). Also
-        returns the share of panels left on their own date."""
-        perm = torch.randperm(B, device=device)
-        source = torch.empty_like(perm)
-        source[perm] = perm.roll(1)  # a cycle through all panels: nobody gets its own target
-        if timestamp is None or B < 2:
-            return source, 0.0
-        date = timestamp.to(device) // 1_000_000
-        for _ in range(8):
-            same = date[source] == date
-            if not same.any():
+    def _placebo_source(timestamp: torch.Tensor | None, B: int, device: torch.device) -> tuple[torch.Tensor, float, float]:
+        """Panel whose market target each panel gets under ``config.condition_placebo`` [B].
+
+        Guaranteed derangement (``source[b] != b`` for every b, so no panel ever receives its own full mean which
+        would leak its own target). Prefers sources on a different date with the same time of day (timestamp
+        YYYYMMDDHHMMSS), then a different date, and only uses the same date when the micro-batch has no other date.
+        Raises ``ValueError`` for ``B < 2``: with one panel the cycle mapping is the identity and ``common[0]``
+        contains panel 0's own future targets. Returns ``(source, same_date_share, diff_tod_share)``.
+        """
+        if B < 2:
+            raise ValueError(
+                "condition_placebo requires micro-batch size >= 2: with B=1 the panel can only be paired with "
+                "itself and receives its own mean target (self-leakage). Increase data.micro_batch_size_per_gpu "
+                "or use gradient accumulation."
+            )
+        seed = int(torch.randint(0, 2**31 - 1, (1,), device=device).item())
+        rng = random.Random(seed)
+        perm = list(range(B))
+        rng.shuffle(perm)
+        source = [0] * B
+        for i in range(B):
+            source[perm[i]] = perm[(i + 1) % B]  # single cycle: source[i] != i for all i
+
+        ts = [0] * B if timestamp is None else [int(t) for t in timestamp.reshape(-1).tolist()[:B]]
+        dates = [t // 1_000_000 for t in ts]
+        tods = [t % 1_000_000 for t in ts]
+
+        def pair_cost(i: int, s: int) -> tuple[int, int]:
+            return int(dates[s] == dates[i]), int(tods[s] != tods[i])
+
+        sd = sum(pair_cost(i, source[i])[0] for i in range(B))
+        dt = sum(pair_cost(i, source[i])[1] for i in range(B))
+        for _ in range(min(6000, max(400, 200 * B))):
+            if sd == 0 and dt == 0:
                 break
-            source[same] = torch.randint(B, (int(same.sum()),), device=device)
-        return source, (date[source] == date).float().mean().item()
+            i, j = rng.randrange(B), rng.randrange(B)
+            if i == j:
+                continue
+            si, sj = source[i], source[j]
+            if sj == i or si == j:  # a swap must preserve the derangement
+                continue
+            c_si_new, c_sj_new = pair_cost(i, sj), pair_cost(j, si)
+            c_si_old, c_sj_old = pair_cost(i, si), pair_cost(j, sj)
+            nsd, ndt = sd - c_si_old[0] - c_sj_old[0] + c_si_new[0] + c_sj_new[0], dt - c_si_old[1] - c_sj_old[1] + c_si_new[1] + c_sj_new[1]
+            if (nsd, ndt) < (sd, dt) or (nsd == sd and ndt == dt and rng.random() < 0.03):
+                source[i], source[j] = sj, si
+                sd, dt = nsd, ndt
+
+        out = torch.tensor(source, dtype=torch.long, device=device)
+        return out, sd / B, dt / B
 
     def _peer_attention(
         self, rows: torch.Tensor, keys: torch.Tensor, values: torch.Tensor, mask: torch.Tensor, batch_idx, pos
@@ -847,10 +882,11 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
             stock_stats = self._target_stats("stock", u_valid) if config.target_mode == "single" else None
             condition = None  # [S, H, D] standardized c+_{-i}, with config.market_condition
             placebo_same_date = None  # share of panels whose placebo target is from their own date
+            placebo_diff_tod = None  # share of panels whose placebo target is from a different time of day
             if config.market_condition == "loo_mean":
                 source = None
                 if config.condition_placebo:
-                    source, placebo_same_date = self._placebo_source(timestamp, B, u.device)
+                    source, placebo_same_date, placebo_diff_tod = self._placebo_source(timestamp, B, u.device)
                 condition = self._market_condition(u, u_valid, common, counts, batch_idx, source)
             peer_keys = peer_values = None  # [B, N, D], [B, N, H, D] of the "peer_attn" condition
             if config.market_condition == "peer_attn":
@@ -943,6 +979,7 @@ class QTSMFJepaModel(QTSMFJepaPreTrainedModel):
                 metrics.update({f"cond/explained_h{h}": v for h, v in zip(config.horizons, explained, strict=False)})
             if placebo_same_date is not None:
                 metrics["cond/placebo_same_date"] = torch.tensor(placebo_same_date)
+                metrics["cond/placebo_diff_tod"] = torch.tensor(placebo_diff_tod)
             if attn_entropy is not None:
                 metrics["cond/attn_entropy"] = attn_entropy
                 metrics["cond/attn_sink"] = attn_sink

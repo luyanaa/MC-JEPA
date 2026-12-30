@@ -16,8 +16,11 @@ import os
 
 os.environ["NCCL_DEBUG"] = "WARN"
 
+import glob
 import logging
 import random
+import re
+import shutil
 import time
 from contextlib import nullcontext
 
@@ -35,7 +38,9 @@ from transformers import AutoConfig, AutoModel
 
 import mc_jepa.models  # noqa: F401
 from mc_jepa.datasets.v3.series_dataset import StockSeriesDataset
+from mc_jepa.datasets.v4 import indexed_dataset as v4_index
 from mc_jepa.datasets.v4.panel_dataset import CrossSectionPanelDataset
+from mc_jepa.datasets.v4.series_dataset import StockSeriesDatasetV4
 from mc_jepa.utils.logger import print_rank_0
 from mc_jepa.utils.torch_functional import get_cosine_schedule_with_warmup, get_wsd_schedule_with_warmup
 from mc_jepa.utils.tracking import Tracking
@@ -129,18 +134,21 @@ class PanelJepaTrainer:
                 "series samples have no peers: use model.target_mode=single and model.use_peer_context=false"
             )
 
-        if config.trainer.model_path is None:
+        self.resume_dir = self._resolve_resume_dir()
+        model_path = self.resume_dir or config.trainer.model_path
+        if model_path is None:
             print_rank_0("Initializing model from scratch")
             model = AutoModel.from_config(self.model_config, dtype=torch.float32)
         else:
-            print_rank_0(f"Continue from {config.trainer.model_path}")
-            model = AutoModel.from_pretrained(config.trainer.model_path, config=self.model_config, dtype=torch.float32)
-        if config.trainer.get("init_encoder_from") is not None:
-            print_rank_0(f"Encoders from {config.trainer.init_encoder_from}")
-            load_encoders(model, config.trainer.init_encoder_from)
-        if config.trainer.get("init_model_from") is not None:
-            print_rank_0(f"All weights from {config.trainer.init_model_from}")
-            load_model_init(model, config.trainer.init_model_from)
+            print_rank_0(f"Continue model weights from {model_path}")
+            model = AutoModel.from_pretrained(model_path, config=self.model_config, dtype=torch.float32)
+        if self.resume_dir is None:
+            if config.trainer.get("init_encoder_from") is not None:
+                print_rank_0(f"Encoders from {config.trainer.init_encoder_from}")
+                load_encoders(model, config.trainer.init_encoder_from)
+            if config.trainer.get("init_model_from") is not None:
+                print_rank_0(f"All weights from {config.trainer.init_model_from}")
+                load_model_init(model, config.trainer.init_model_from)
         if config.model.get("enable_gradient_checkpointing", False):
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
@@ -172,8 +180,10 @@ class PanelJepaTrainer:
             "fund_columns": None if fund_columns is None else list(fund_columns),
         }
         if self.data_format == "series":
-            return StockSeriesDataset(
-                data_prefix=os.path.expanduser(split.prefix),
+            prefix = os.path.expanduser(split.prefix)
+            cls = StockSeriesDatasetV4 if _is_v4_prefix(prefix) else StockSeriesDataset
+            return cls(
+                data_prefix=prefix,
                 features=list(data.features),
                 lookback=data.lookback,
                 lookahead=self.model_config.lookahead,
@@ -211,6 +221,37 @@ class PanelJepaTrainer:
     def _collate_fn(self):
         return series_collate_fn if self.data_format == "series" else CrossSectionPanelDataset.collate_fn
 
+    def _resolve_resume_dir(self) -> str | None:
+        """Full trainer checkpoint directory to resume from (model + optimizer + scheduler + step)."""
+        spec = self.config.trainer.get("resume_from_checkpoint", None)
+        if spec is None or spec is False or spec == "":
+            return None
+        if spec is True or (isinstance(spec, str) and spec.lower() in ("auto", "latest")):
+            candidates = find_checkpoints(self.config.trainer.default_local_dir, require_state=True)
+            sync_dir = self.config.trainer.get("sync_dir")
+            if sync_dir:
+                synced = find_checkpoints(sync_dir, require_state=True)
+                if synced and (not candidates or synced[-1][0] > candidates[-1][0]):
+                    restored = self._pull_from_sync_dir(synced[-1][1])
+                    if restored is not None:
+                        return restored
+            return candidates[-1][1] if candidates else None
+        path = os.path.abspath(os.path.expanduser(str(spec)))
+        assert os.path.isdir(path), f"resume_from_checkpoint {path} is not a directory"
+        return path
+
+    def _pull_from_sync_dir(self, ckpt_dir: str) -> str | None:
+        local_root = self.config.trainer.default_local_dir
+        dst = os.path.join(local_root, os.path.basename(ckpt_dir))
+        os.makedirs(local_root, exist_ok=True)
+        if not os.path.exists(os.path.join(dst, "trainer_state.pt")):
+            tmp = dst + f".tmp-{os.getpid()}"
+            if os.path.exists(tmp):
+                shutil.rmtree(tmp)
+            shutil.copytree(ckpt_dir, tmp)
+            os.replace(tmp, dst)
+        return dst
+
     def _build_dataloader(self):
         data = self.config.data
         micro = data.micro_batch_size_per_gpu
@@ -218,6 +259,14 @@ class PanelJepaTrainer:
             f"train_batch_size {data.train_batch_size} must be divisible by world size {self.world_size} x "
             f"micro_batch_size_per_gpu {micro}"
         )
+        if getattr(self.model_config, "condition_placebo", False):
+            if micro < 2:
+                raise ValueError(
+                    "condition_placebo=True requires data.micro_batch_size_per_gpu >= 2; with micro=1 placebo "
+                    "degenerates to the panel's own mean (self-leakage). Use gradient accumulation or a larger micro batch."
+                )
+        if getattr(self.model_config, "fund_features", 0) > 0 and not data.get("fund_path"):
+            raise ValueError("model.fund_features > 0 requires data.fund_path to be set to a PIT parquet table")
         self.grad_accum = data.train_batch_size // (self.world_size * micro)
         assert data.lookback % self.model_config.patch_len == 0, "data.lookback must be a multiple of patch_len"
 
@@ -290,6 +339,9 @@ class PanelJepaTrainer:
             num_training_steps=self.total_training_steps,
             min_lr_ratio=optim_config.get("min_lr_ratio", 0.0),
         )
+        self.start_step, self.start_epoch, self.start_batches_in_epoch = 0, 0, 0
+        if self.resume_dir is not None:
+            self._load_trainer_state(self.resume_dir)
 
     def ema_momentum(self, step: int) -> float | None:
         """``None`` for models without an EMA target encoder (``qtsmmae``, ``qtsmcpc`` with ``target: online``) or
@@ -392,12 +444,120 @@ class PanelJepaTrainer:
         metrics = self._all_reduce_mean({k: v / max(num_batches, 1) for k, v in sums.items()})
         return {f"val/{k}": v for k, v in metrics.items()}
 
-    def save_checkpoint(self, step: int):
+    def _load_trainer_state(self, path: str):
+        state_file = os.path.join(path, "trainer_state.pt")
+        if not os.path.exists(state_file):
+            print_rank_0(f"No trainer_state.pt in {path}: weights-only start at step 0")
+            return
+        state = torch.load(state_file, map_location="cpu", weights_only=False)
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.lr_scheduler.load_state_dict(state["lr_scheduler"])
+        self.start_step = int(state["global_step"])
+        self.start_epoch = int(state["epoch"])
+        self.start_batches_in_epoch = int(state["batches_in_epoch"])
+        if int(state.get("world_size", self.world_size)) != self.world_size:
+            print_rank_0(
+                f"WARN: checkpoint world_size {state.get('world_size')} != current {self.world_size}; "
+                "resuming at epoch start is exact, mid-epoch dataloader cursor is approximate."
+            )
+        rng_file = os.path.join(path, f"rng_state_rank{self.rank}.pt")
+        if os.path.exists(rng_file):
+            rng = torch.load(rng_file, map_location="cpu", weights_only=False)
+            random.setstate(rng["python"])
+            np.random.set_state(rng["numpy"])
+            torch.set_rng_state(rng["torch_cpu"])
+            if torch.cuda.is_available() and rng.get("torch_cuda") is not None:
+                torch.cuda.set_rng_state(rng["torch_cuda"])
+        print_rank_0(
+            f"Resumed trainer state from {path}: step {self.start_step}, epoch {self.start_epoch}, "
+            f"batches_in_epoch {self.start_batches_in_epoch}"
+        )
+
+    def save_checkpoint(self, step: int, epoch: int = 0, batches_in_epoch: int = 0):
         path = os.path.join(self.config.trainer.default_local_dir, f"global_step_{step}")
+        # All ranks write their own RNG state; rank 0 writes model, optimizer, scheduler and progress.
         if self.rank == 0:
             os.makedirs(path, exist_ok=True)
-            self.model.save_pretrained(path)
         dist.barrier()
+        rng = {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch_cpu": torch.get_rng_state(),
+            "torch_cuda": torch.cuda.get_rng_state(self.device) if torch.cuda.is_available() else None,
+        }
+        torch.save(rng, os.path.join(path, f".rng_state_rank{self.rank}.pt.tmp"))
+        os.replace(
+            os.path.join(path, f".rng_state_rank{self.rank}.pt.tmp"),
+            os.path.join(path, f"rng_state_rank{self.rank}.pt"),
+        )
+        if self.rank == 0:
+            self.model.save_pretrained(path)
+            state = {
+                "global_step": int(step),
+                "epoch": int(epoch),
+                "batches_in_epoch": int(batches_in_epoch),
+                "optimizer": self.optimizer.state_dict(),
+                "lr_scheduler": self.lr_scheduler.state_dict(),
+                "world_size": int(self.world_size),
+                "total_training_steps": int(self.total_training_steps),
+            }
+            torch.save(state, os.path.join(path, ".trainer_state.pt.tmp"))
+            os.replace(os.path.join(path, ".trainer_state.pt.tmp"), os.path.join(path, "trainer_state.pt"))
+            # make each checkpoint dir self-contained for tools/eval_jepa_probe.py (config.yaml lookup)
+            run_cfg = os.path.join(self.config.trainer.default_local_dir, "config.yaml")
+            if os.path.exists(run_cfg) and not os.path.exists(os.path.join(path, "config.yaml")):
+                shutil.copy2(run_cfg, os.path.join(path, "config.yaml"))
+            import json
+
+            with open(os.path.join(path, "state.json"), "w") as f:
+                json.dump(
+                    {
+                        "global_step": int(step),
+                        "total_training_steps": int(self.total_training_steps),
+                        "epoch": int(epoch),
+                        "batches_in_epoch": int(batches_in_epoch),
+                        "saved_at": time.time(),
+                    },
+                    f,
+                    indent=2,
+                )
+        dist.barrier()
+        if self.rank == 0:
+            self._prune_and_sync(path)
+        dist.barrier()
+
+    def _prune_and_sync(self, saved_path: str):
+        config = self.config.trainer
+        sync_dir = config.get("sync_dir")
+        if sync_dir:
+            sync_dir = os.path.expanduser(sync_dir)
+            os.makedirs(sync_dir, exist_ok=True)
+            run_cfg = os.path.join(self.config.trainer.default_local_dir, "config.yaml")
+            if os.path.exists(run_cfg) and not os.path.exists(os.path.join(sync_dir, "config.yaml")):
+                shutil.copy2(run_cfg, os.path.join(sync_dir, "config.yaml"))
+            dst = os.path.join(sync_dir, os.path.basename(saved_path))
+            if os.path.isdir(dst):
+                shutil.rmtree(dst)
+            tmp = dst + f".tmp-{os.getpid()}"
+            if os.path.exists(tmp):
+                shutil.rmtree(tmp)
+            shutil.copytree(saved_path, tmp)
+            # Sync is local FS (e.g. mounted Google Drive); atomic dir swap via rename within same filesystem.
+            if os.path.exists(dst):
+                shutil.rmtree(dst)
+            os.rename(tmp, dst)
+            sync_limit = config.get("sync_total_limit")
+            if sync_limit is not None:
+                synced = find_checkpoints(sync_dir, require_state=True)
+                for _, old in synced[:-int(sync_limit)]:
+                    if os.path.abspath(old) != os.path.abspath(dst):
+                        shutil.rmtree(old, ignore_errors=True)
+        limit = config.get("save_total_limit")
+        if limit is not None and int(limit) > 0:
+            ckpts = find_checkpoints(self.config.trainer.default_local_dir, require_state=False)
+            for _, old in ckpts[:-int(limit)]:
+                if os.path.abspath(old) != os.path.abspath(saved_path):
+                    shutil.rmtree(old, ignore_errors=True)
 
     def fit(self):
         config = self.config
@@ -410,13 +570,36 @@ class PanelJepaTrainer:
                 config=OmegaConf.to_container(config, resolve=True),
             )
 
-        global_step, epoch = 0, 0
+        global_step, epoch = self.start_step, self.start_epoch
+        batches_in_epoch = self.start_batches_in_epoch
         last_val_metrics = None
-        progress = tqdm(total=self.total_training_steps, desc="Train", disable=self.rank != 0)
+        save_time_interval = config.trainer.get("save_time_interval_sec")
+        last_save_time = time.time()
+        progress = tqdm(total=self.total_training_steps, initial=global_step, desc="Train", disable=self.rank != 0)
         while global_step < self.total_training_steps:
             self.train_sampler.set_epoch(epoch)
+            # Skip dataloader batches already consumed in this epoch before an interruption. Snapshot RNG BEFORE
+            # iter() (which draws _base_seed) and restore it after skipping (which re-runs __getitem__ random
+            # subsampling): the first unconsumed batch then draws from the exact post-checkpoint RNG position.
+            if batches_in_epoch > 0:
+                rng_cpu = torch.get_rng_state()
+                rng_np = np.random.get_state()
+                rng_py = random.getstate()
+                rng_cuda = torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None
+            data_iter = iter(self.train_dataloader)
+            if batches_in_epoch > 0:
+                for _ in range(batches_in_epoch):
+                    if next(data_iter, None) is None:
+                        break
+                torch.set_rng_state(rng_cpu)
+                np.random.set_state(rng_np)
+                random.setstate(rng_py)
+                if rng_cuda is not None:
+                    torch.cuda.set_rng_state(rng_cuda, self.device)
             micro_batches = []
-            for batch in self.train_dataloader:
+            exhausted = False
+            for batch in data_iter:
+                batches_in_epoch += 1
                 micro_batches.append(batch)
                 if len(micro_batches) < self.grad_accum:
                     continue
@@ -431,22 +614,59 @@ class PanelJepaTrainer:
                     metrics.update(last_val_metrics)
                 if tracking is not None:
                     tracking.log(data=metrics, step=global_step)
-                if is_last_step or global_step % config.trainer.save_freq == 0:
-                    self.save_checkpoint(global_step)
+                due_time = save_time_interval is not None and time.time() - last_save_time >= save_time_interval
+                if is_last_step or global_step % config.trainer.save_freq == 0 or due_time:
+                    # saved right after an optimizer step: micro_batches is empty and the next unconsumed batch
+                    # is exactly (epoch, batches_in_epoch)
+                    self.save_checkpoint(global_step, epoch, batches_in_epoch)
+                    last_save_time = time.time()
                 if is_last_step:
+                    exhausted = True
                     break
-            epoch += 1
+            if not exhausted:
+                # Reached the end of the dataloader: advance epoch and reset per-epoch batch cursor.
+                # Note: checkpoints are only written right after an optimizer step, where micro_batches is empty,
+                # so batches_in_epoch is a multiple of grad_accum and the next epoch starts cleanly at 0.
+                epoch += 1
+                batches_in_epoch = 0
         progress.close()
         print_rank_0(f"Final validation metrics: {last_val_metrics}")
 
 
+def _is_v4_prefix(prefix: str) -> bool:
+    try:
+        with open(v4_index.index_file_path(prefix), "rb") as f:
+            return f.read(len(v4_index.MAGIC)) == v4_index.MAGIC
+    except OSError:
+        return False
+
+
+def find_checkpoints(root: str | None, require_state: bool = True) -> list[tuple[int, str]]:
+    """Sorted ``(step, dir)`` of complete ``global_step_<N>`` checkpoints under ``root`` (incl. sync dirs)."""
+    if not root or not os.path.isdir(root):
+        return []
+    out = []
+    for d in glob.glob(os.path.join(os.path.expanduser(root), "global_step_*")):
+        m = re.fullmatch(r"global_step_(\d+)", os.path.basename(d))
+        if not m or not os.path.isdir(d) or d.endswith(".tmp"):
+            continue
+        if not os.path.exists(os.path.join(d, "model.safetensors")):
+            continue
+        if require_state and not os.path.exists(os.path.join(d, "trainer_state.pt")):
+            continue
+        out.append((int(m.group(1)), d))
+    return sorted(out, key=lambda x: x[0])
+
+
 def run(config):
     # a node with a broken driver lists GPUs in nvidia-smi but fails CUDA init; training would silently fall to CPU
-    if not torch.cuda.is_available():
+    allow_cpu = bool(config.trainer.get("allow_cpu", False))
+    if not torch.cuda.is_available() and not allow_cpu:
         raise RuntimeError("CUDA is not available (check torch.cuda.is_available() on this node)")
-    dist.init_process_group("nccl")
+    dist.init_process_group("nccl" if torch.cuda.is_available() else "gloo")
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    torch.cuda.set_device(local_rank)
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
     print_rank_0(OmegaConf.to_yaml(config))
     trainer = PanelJepaTrainer(config, local_rank=local_rank)
     trainer.fit()
@@ -460,6 +680,8 @@ def main(config):
     if config.get("timestamp") is None:
         config.timestamp = int(time.time())
     config.trainer.experiment_name = f"{config.timestamp}"
+    # Keep default_local_dir stable on resume so resume_from_checkpoint=auto finds prior local checkpoints;
+    # resume- prefix is not applied here (explicit checkpoint dirs are passed via trainer.resume_from_checkpoint).
     prefix = "" if config.trainer.model_path is None else "continue-"
     if config.trainer.default_local_dir is None:
         config.trainer.default_local_dir = (
@@ -475,7 +697,7 @@ def main(config):
     np.random.seed(config.trainer.seed)
     torch.manual_seed(config.trainer.seed)
 
-    with open(f"{config.trainer.default_local_dir}/train.log", "a") as fout, redirect_stdout(fout):
+    with open(f"{config.trainer.default_local_dir}/train.log", "a", buffering=1) as fout, redirect_stdout(fout):
         run(config)
 
 

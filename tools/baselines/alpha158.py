@@ -15,9 +15,13 @@ available history (qlib's ``min_periods=1``). Differences from qlib:
 over the fit rows, clipped to +-3, missing values set to 0.
 """
 
+import os
+import shutil
+import tempfile
 import warnings
 from functools import partial
 from multiprocessing import Pool
+from pathlib import Path
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -54,9 +58,14 @@ def daily_bars(data: MMapIndexedDatasetV3, s: int) -> tuple[np.ndarray, dict[str
     """Dates and daily open / high / low / close / volume / vwap of symbol ``s``; non-positive prices are NaN."""
     a, b = data.symbol_range(s)
     bars = data.read(a, b, ["open", "high", "low", "close", "volume"], dtype=np.float64)
+    date = data.timeline[np.asarray(data.time_ids[a:b])] // 1_000_000
+    return bars_from_1min(date, bars)
+
+
+def bars_from_1min(date: np.ndarray, bars: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Daily bars from per-bar ``date`` (YYYYMMDD) and ``bars`` [N, 5] (open, high, low, close, volume)."""
     price = np.where(bars[:, :4] > 0, bars[:, :4], np.nan)
     volume = bars[:, 4]
-    date = data.timeline[np.asarray(data.time_ids[a:b])] // 1_000_000
     starts = np.flatnonzero(np.r_[True, date[1:] != date[:-1]])
     ends = np.r_[starts[1:], len(date)]
     traded = np.where(np.isfinite(price[:, 3]), volume, 0.0)
@@ -249,4 +258,155 @@ def normalize(x: np.ndarray, fit: np.ndarray, clip: float = 3.0) -> np.ndarray:
         col /= mad + EPS
         np.clip(col, -clip, clip, out=col)
         col[~np.isfinite(col)] = 0.0
+    return x
+
+
+def compute_streaming(
+    prefix: str, start: int, end: int, history: int | None = None, work_dir: str | Path | None = None,
+    chunk_symbols: int = 32, slice_t: int = 16384, progress: bool = True,
+) -> tuple[dict[str, np.ndarray], Path]:
+    """Memmap-backed raw Alpha158 for v3 or v4 mmap prefixes, with bounded RAM.
+
+    Returns ``(arrays, tmp_dir)`` where ``arrays['alpha158']`` is a writable float32 ``np.memmap`` of shape
+    ``[N, 158]``; the caller MUST remove ``tmp_dir`` after saving ``arrays``.
+    """
+    from numpy.lib.format import open_memmap
+
+    from mc_jepa.datasets.v4.indexed_dataset import MAGIC as V4_MAGIC
+    from mc_jepa.datasets.v4.indexed_dataset import MMapIndexedDatasetV4
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="alpha158_mm_", dir=None if work_dir is None else str(work_dir)))
+    try:
+        is_v4 = False
+        idx_path = prefix + ".idx"
+        if os.path.exists(idx_path):
+            with open(idx_path, "rb") as f:
+                is_v4 = f.read(len(V4_MAGIC)) == V4_MAGIC
+        data = MMapIndexedDatasetV4(prefix) if is_v4 else MMapIndexedDatasetV3(prefix)
+        symbols_list = data.symbols
+        sym_width = max((len(str(s)) for s in symbols_list), default=1)
+        cols_o = ("open", "high", "low", "close", "volume")
+
+        def _iter_one(sid: int):
+            s = int(sid)
+            if not is_v4:
+                a, b = data.symbol_range(s)
+                if b - a < 2:
+                    return None
+                bars = data.read(a, b, list(cols_o), dtype=np.float64)
+                date = data.timeline[np.asarray(data.time_ids[a:b])] // 1_000_000
+                d_int, b_dict = bars_from_1min(date, bars)
+            else:
+                parts: list[list[np.ndarray]] = [[] for _ in range(6)]  # date, o, h, l, c, v (concat later)
+                timeline = data.timeline
+                sids = np.array([s], dtype=np.int64)
+                for ta in range(0, data.num_timestamps, slice_t):
+                    tb = min(ta + slice_t, data.num_timestamps)
+                    valid = data.grid("valid", ta, tb, sids)[0]
+                    if not valid.any():
+                        continue
+                    ts_s = timeline[ta:tb][valid]
+                    parts[0].append(ts_s // 1_000_000)
+                    for j, name in enumerate(cols_o):
+                        g = data.grid(name, ta, tb, sids, dtype=np.float64)[0][valid]
+                        parts[j + 1].append(g)
+                if not parts[0]:
+                    return None
+                date = np.concatenate(parts[0])
+                mat = np.column_stack([np.concatenate(parts[j]) for j in range(1, 6)])
+                d_int, b_dict = bars_from_1min(date, mat)
+            keep = (d_int >= start) & (d_int < end)
+            if not keep.any():
+                return None
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                x = features(b_dict, history)
+            return s, d_int[keep].astype(np.int32), x[keep]
+
+        sym_parts, date_parts, x_parts = [], [], []
+        total = 0
+        it = range(0, data.num_symbols, chunk_symbols)
+        if progress:
+            it = tqdm(it, desc="alpha158")
+        for s0 in it:
+            for sid in range(s0, min(s0 + chunk_symbols, data.num_symbols)):
+                res = _iter_one(sid)
+                if res is None:
+                    continue
+                s, d_arr, x_arr = res
+                sym_arr = np.full(len(d_arr), str(symbols_list[s]), dtype=f"<U{sym_width}")
+                # write per-symbol blocks directly as small npy part files (keeps Python list RAM minimal)
+                p_sym = tmp_dir / f"sym_{s}.npy"
+                p_date = tmp_dir / f"date_{s}.npy"
+                p_x = tmp_dir / f"x_{s}.npy"
+                np.save(p_sym, sym_arr)
+                np.save(p_date, d_arr)
+                np.save(p_x, x_arr)
+                sym_parts.append(p_sym)
+                date_parts.append(p_date)
+                x_parts.append(p_x)
+                total += len(d_arr)
+                del sym_arr, d_arr, x_arr
+
+        if total == 0:
+            raise ValueError(f"no Alpha158 rows in [{start}, {end})")
+        out_sym = open_memmap(str(tmp_dir / "symbol.npy"), mode="w+", dtype=f"<U{sym_width}", shape=(total,))
+        out_date = open_memmap(str(tmp_dir / "date.npy"), mode="w+", dtype=np.int32, shape=(total,))
+        out_x = open_memmap(str(tmp_dir / "alpha158.npy"), mode="w+", dtype=np.float32, shape=(total, len(NAMES)))
+        pos = 0
+        for p_s, p_d, p_x in zip(sym_parts, date_parts, x_parts, strict=True):
+            a_s = np.load(p_s, mmap_mode="r")
+            a_d = np.load(p_d, mmap_mode="r")
+            a_x = np.load(p_x, mmap_mode="r")
+            out_sym[pos : pos + len(a_d)] = a_s
+            out_date[pos : pos + len(a_d)] = a_d
+            out_x[pos : pos + len(a_d)] = a_x
+            pos += len(a_d)
+            del a_s, a_d, a_x
+            p_s.unlink(); p_d.unlink(); p_x.unlink()
+        out_sym.flush(); out_date.flush(); out_x.flush()
+        del out_sym, out_date, out_x
+        return (
+            {
+                "symbol": np.load(tmp_dir / "symbol.npy", mmap_mode="r"),
+                "date": np.load(tmp_dir / "date.npy", mmap_mode="r"),
+                "alpha158": np.load(tmp_dir / "alpha158.npy", mmap_mode="r+"),
+            },
+            tmp_dir,
+        )
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def normalize_streaming(x: np.ndarray, fit: np.ndarray, clip: float = 3.0, max_fit_rows: int = 500_000) -> np.ndarray:
+    """``normalize`` on a large (memmap) array: median/MAD from an evenly spaced fit-row subsample, then block-wise
+    in-place normalization so peak RAM stays bounded (~100 MB) regardless of row count."""
+    fit_idx = np.flatnonzero(fit)
+    if len(fit_idx) > max_fit_rows:
+        sel = np.linspace(0, len(fit_idx) - 1, max_fit_rows).astype(np.int64)
+        fit_idx = fit_idx[sel]
+    sub = np.asarray(x[fit_idx], dtype=np.float32)  # [<=max_fit_rows, 158] in RAM
+    medians = np.zeros(x.shape[1], dtype=np.float32)
+    scales = np.zeros(x.shape[1], dtype=np.float32)
+    for j in range(x.shape[1]):
+        col = sub[:, j]
+        col = col[np.isfinite(col)]
+        if len(col):
+            med = np.median(col)
+            mad = np.median(np.abs(col - med)) * 1.4826
+            medians[j], scales[j] = med, mad + EPS
+        else:
+            medians[j], scales[j] = 0.0, 1.0
+    del sub, fit_idx
+    block = 65536
+    for a in range(0, len(x), block):
+        b = min(a + block, len(x))
+        chunk = np.asarray(x[a:b], dtype=np.float32)
+        chunk = (chunk - medians[None, :]) / scales[None, :]
+        np.clip(chunk, -clip, clip, out=chunk)
+        chunk[~np.isfinite(chunk)] = 0.0
+        x[a:b] = chunk
+    if hasattr(x, "flush"):
+        x.flush()
     return x

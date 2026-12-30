@@ -1,11 +1,13 @@
 """Frozen-encoder ridge probes for series and panel JEPA checkpoints (``qtsmfjepa``) on v3 1-min data.
 
-One sample is one (stock, trading day): the encoder embeds the 240 bars up to the 15:00 close of day ``t``. Labels
-are computed over the stock's own consecutive trading days, and are dropped when the stock skips a market trading day:
+One sample is one (stock, trading day): the encoder embeds ``lookback`` bars (960 by default) up to the 15:00 close of
+day ``t``. Labels are computed over the stock's own consecutive trading days, and are dropped when the stock skips
+a market trading day:
 
-    return         ``return_1d_delay_1d`` = close(t+2) / close(t+1) - 1, the next-day return a daily strategy trades
+    return             ``return_1d_delay_1d`` = close(t+2) / close(t+1) - 1, the next-day return a daily strategy trades
     return_5d          ``return_5d_delay_1d`` = close(t+6) / close(t+1) - 1
     return_20d         ``return_20d_delay_1d`` = close(t+21) / close(t+1) - 1
+    return_60d         ``return_60d_delay_1d`` = close(t+61) / close(t+1) - 1
     beta_20d           OLS slope of the stock's daily returns on the market's over days t+1 .. t+20; the market is
                        the equal-weight mean of all stocks' daily returns, both clipped to +-20%
     jump_1d            1 if |close(t+1) / close(t) - 1| >= 9.5% (a limit-scale move), else 0; moves beyond 20.5%
@@ -26,9 +28,10 @@ are computed over the stock's own consecutive trading days, and are dropped when
                        respond to the market move the label window actually had. It measures whether the state
                        encodes market exposures (market-conditioned JEPA)
     return_5d_cond     the same for ``return_5d``
-    beta_20d_idx       OLS beta on the HS300 index over days t+2 .. t+21, the hedge ratio of a tranche bought at
-                       close(t+1); needs index closes, so ``labels`` does not build it; it only runs when the column is
-                       added; fit on the level itself (clipped to +-3), since a hedge needs beta units, not a rank
+    beta_20d_idx       OLS beta on an index over days t+2 .. t+21, the hedge ratio of a tranche bought at
+                       close(t+1); built by ``labels --index-closes <csv/parquet of date,close>`` (otherwise the
+                       column is absent and ``probe`` skips the task); fit on the level itself (clipped to +-3),
+                       since a hedge needs beta units, not a rank
 
 The minute tasks are decided at the 11:30 morning close of day ``t`` instead (``MIDDAY_TIME``), so their next k bars,
 13:01 .. 13:0k, hold no overnight gap or opening auction (after 15:00 they would be mostly the gap). Their labels are
@@ -48,7 +51,10 @@ AUC, which then picks the ridge penalty), ``volume_profile_k`` the log deviation
 level (clipped), the others its log.
 
 Splits are by decision date: probe-train ``[--train-start, 20220701)``, eval ``[20220701, 20230101)`` to pick the
-ridge penalty, test ``[20230101, 20260101)`` to report. Pretraining also stops before 20220701.
+ridge penalty, test ``[20230101, 20260101)`` to report. By default splits are Purged: a decision is kept only if
+its label's last trading day (e.g. t+21 for 20d returns, t+61 for 60d) is strictly before the split end, with
+optional extra ``--embargo-days`` (`--no-purge` restores the unpurged legacy split). Pretraining stops before
+20220701.
 
 Feature sets: ``online`` (CLS state of the online encoder), ``hand`` (handcrafted statistics of
 the same raw window, a baseline with the same information) and ``online+hand`` (adds back the price and volume scale
@@ -124,8 +130,11 @@ default, lookback up to its 512-bar context) writes ``kronos`` (last-bar state) 
 backtesting.
 """
 
+import gc
 import itertools
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import click
@@ -141,7 +150,7 @@ import mc_jepa.models  # noqa: F401
 from mc_jepa.datasets.v3.indexed_dataset import MMapIndexedDatasetV3
 from mc_jepa.datasets.v3.series_dataset import StockSeriesDataset
 from mc_jepa.datasets.v4 import indexed_dataset as v4_index
-from mc_jepa.datasets.v4.series_dataset import CrossSectionSeriesDataset
+from mc_jepa.datasets.v4.series_dataset import CrossSectionSeriesDataset, StockSeriesDatasetV4
 from mc_jepa.trainer.panel_jepa_trainer import series_collate_fn
 from tools.baselines import alpha158
 
@@ -156,6 +165,7 @@ TASKS = {
     "return": ("return_1d_delay_1d", "xs"),
     "return_5d": ("return_5d_delay_1d", "xs"),
     "return_20d": ("return_20d_delay_1d", "xs"),
+    "return_60d": ("return_60d_delay_1d", "xs"),
     **{f"return_{k}min": (f"return_{k}min", "xs") for k in MINUTES},
     **{f"volatility_{k}min": (f"volatility_{k}min", "log") for k in MINUTES},
     **{f"return_skip1_{k}min": (f"return_skip1_{k}min", "xs") for k in MINUTES},
@@ -177,7 +187,16 @@ TASKS = {
 TASK_TIME = {task: MIDDAY_TIME for task in TASKS if task.endswith("min")}  # decision time, DECISION_TIME if absent
 PROFILE_TASKS = tuple(task for task in TASKS if task.startswith("volume_profile_"))
 # tasks whose test predictions are written, for the backtests and the profile error
-PRED_TASKS = ("return", "return_5d", "return_20d", "beta_20d_idx") + PROFILE_TASKS
+PRED_TASKS = ("return", "return_5d", "return_20d", "return_60d", "beta_20d_idx") + PROFILE_TASKS
+# last trading day of a task's label window relative to its decision day t (in market trading days, where day t
+# itself is offset 0). Used by Purged splits so a train/eval label window never crosses into the next split.
+TASK_LABEL_END_DAYS = {
+    "return": 2, "return_cond": 2, "return_5d": 6, "return_5d_cond": 6, "return_20d": 21, "return_60d": 61,
+    "beta_20d": 20, "beta_20d_idx": 21, "jump_1d": 1, "volatility": 1, "volatility_5d": 5, "max_drawdown_5d": 5,
+    "volume": 1, "volume_5d": 5, "open_volume_share": 1,
+    **{task: 0 for task in TASK_TIME},
+    **{task: 1 for task in PROFILE_TASKS},
+}  # fmt: skip
 # defaults, each kept when all its parts are in the embeddings
 FEATURE_SETS = (
     "online", "hand", "online+hand", "stats", "hand_norm", "hand_norm+stats", "online+stats", "alpha158",
@@ -279,101 +298,259 @@ def _volume_profile(volume: np.ndarray, tod: np.ndarray, day_id: np.ndarray) -> 
     return np.where(ok[:, None], vol / np.where(ok, vol.sum(axis=1), 1)[:, None], np.nan)
 
 
-def compute_labels(data: MMapIndexedDatasetV3) -> pd.DataFrame:
-    """Daily labels per (symbol, decision date) from the 1-min bars."""
+def _stock_day_labels(close: np.ndarray, volume: np.ndarray, ts: np.ndarray, calendar: np.ndarray):
+    """Per-stock daily label columns and market/beta accumulators from that stock's own bars.
+
+    ``close`` / ``volume`` / ``ts`` are 1-D arrays of the stock's consecutive bars in time order. Shared by the v3
+    and v4 paths so both produce identical labels.
+    """
+    close = np.where(close > 0, close, np.nan)
+    date = ts // 1_000_000
+    starts = np.flatnonzero(np.r_[True, date[1:] != date[:-1]])
+    ends = np.r_[starts[1:], len(date)]
+    day_id = np.repeat(np.arange(len(starts)), ends - starts)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ret = np.r_[np.nan, close[1:] / close[:-1] - 1]
+    valid = np.isfinite(ret)
+    r = np.where(valid, ret, 0.0)
+    count = np.add.reduceat(valid.astype(np.int64), starts).astype(np.float64)
+    sum_r = np.add.reduceat(r, starts)
+    sum_r2 = np.add.reduceat(r * r, starts)
+
+    day = date[starts]
+    day_idx = np.searchsorted(calendar, day)
+    day_close = close[ends - 1]
+    day_max, day_min = np.fmax.reduceat(close, starts), np.fmin.reduceat(close, starts)
+    day_mdd = np.fmax.reduceat(1 - close / pd.Series(close).groupby(day_id).cummax().to_numpy(), starts)
+    day_volume = np.add.reduceat(volume, starts)
+    day_volume = np.where(day_volume > 0, day_volume, np.nan)
+    cum_volume = np.cumsum(volume)
+    open_volume = cum_volume[np.minimum(starts + 30, ends) - 1] - cum_volume[starts] + volume[starts]
+    open_share = np.where(ends - starts >= MIN_BARS_PER_DAY, open_volume / day_volume, np.nan)
+    day_ret = _ahead(day_close, 1, day_idx) / day_close - 1  # day t+1's return, at row t
+    day_ret = np.where(np.abs(day_ret) <= MAX_DAILY_MOVE, day_ret, np.nan)
+
+    stats = (count, sum_r, sum_r2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        labels = {
+            "return_1d_delay_1d": _ahead(day_close, 2, day_idx) / _ahead(day_close, 1, day_idx) - 1,
+            "return_5d_delay_1d": _ahead(day_close, 6, day_idx) / _ahead(day_close, 1, day_idx) - 1,
+            "return_20d_delay_1d": _ahead(day_close, 21, day_idx) / _ahead(day_close, 1, day_idx) - 1,
+            "return_60d_delay_1d": _ahead(day_close, 61, day_idx) / _ahead(day_close, 1, day_idx) - 1,
+            "jump_1d": np.where(np.isfinite(day_ret), (np.abs(day_ret) >= JUMP_MOVE).astype(np.float64), np.nan),
+            "volatility_1d": _realized_vol(stats, range(1, 2), day_idx),
+            "volatility_5d": _realized_vol(stats, range(1, 6), day_idx),
+            "max_drawdown_5d": _max_drawdown(day_close, day_max, day_min, day_mdd, range(1, 6), day_idx),
+            "volume_ratio_1d": _ahead(day_volume, 1, day_idx) / day_volume,
+            "volume_5d": sum(_ahead(day_volume, k, day_idx) for k in range(1, 6)) / 5 / day_volume,
+            "open_volume_share_1d": _ahead(open_share, 1, day_idx),
+        }
+        window, after, before = _after_bar(close, volume, ts % 1_000_000, day_id, MIDDAY_TIME, max(MINUTES))
+        r = window[:, 1:] / window[:, :-1] - 1
+        for k in MINUTES:
+            ok = np.isfinite(r[:, :k]).all(axis=1)
+            labels[f"return_{k}min"] = np.where(ok, window[:, k] / window[:, 0] - 1, np.nan)
+            labels[f"return_skip1_{k}min"] = np.where(ok, window[:, k] / window[:, 1] - 1, np.nan)
+            labels[f"volatility_{k}min"] = np.where(ok, r[:, :k].std(axis=1), np.nan)
+            labels[f"volume_{k}min"] = np.where(before > 0, after[:, :k].mean(axis=1) / before, np.nan)
+        share = _volume_profile(volume, ts % 1_000_000, day_id)
+        profile = pd.DataFrame(share).rolling(PROFILE_DAYS).mean().to_numpy()  # days t-19 .. t, known at t
+        for k in range(PROFILE_BINS):
+            labels[f"volume_profile_{k + 1}"] = np.log(_ahead(share[:, k], 1, day_idx) / profile[:, k])
+            labels[f"volume_profile_avg_{k + 1}"] = profile[:, k]
+
+    # day t's own return, at row t, for the market series and beta
+    own_ret = np.full(len(day), np.nan)
+    own_ret[1:] = day_ret[:-1]
+    own_ret_clip = np.clip(own_ret, -MAX_DAILY_MOVE, MAX_DAILY_MOVE)
+    r_pm = np.clip(r, -MAX_DAILY_MOVE, MAX_DAILY_MOVE).astype(np.float32)  # afternoon 1-min returns
+    return day, day_idx, labels, own_ret_clip, r_pm
+
+
+def _iter_stock_bars(data, sids: np.ndarray, slice_t: int = 16384):
+    """Yield ``(symbol_id, close, volume, ts)`` for each requested symbol in order, from a v3 or v4 dataset.
+
+    The v4 path reads time slices of ``close``/``volume``/``valid`` grids (bounded RAM, contiguous block reads) and
+    selects only bars with ``valid=True`` so each stock's arrays match its v3 rows ``symbol_range(s)`` exactly.
+    """
+    sids = np.asarray(sids, dtype=np.int64)
+    if isinstance(data, MMapIndexedDatasetV3):
+        timeline = data.timeline
+        for s in sids:
+            a, b = data.symbol_range(int(s))
+            if b - a < 2:
+                continue
+            bars = data.read(a, b, ["close", "volume"], dtype=np.float64)
+            ts = timeline[np.asarray(data.time_ids[a:b])]
+            yield int(s), bars[:, 0], bars[:, 1], ts
+        return
+    # v4
+    timeline = data.timeline
+    T = data.num_timestamps
+    for s0 in range(0, len(sids), 32):
+        chunk_sids = sids[s0 : s0 + 32]
+        cl_parts: list[list[np.ndarray]] = [[] for _ in chunk_sids]
+        vo_parts: list[list[np.ndarray]] = [[] for _ in chunk_sids]
+        ts_parts: list[list[np.ndarray]] = [[] for _ in chunk_sids]
+        for ta in range(0, T, slice_t):
+            tb = min(ta + slice_t, T)
+            close_g = data.grid("close", ta, tb, chunk_sids, dtype=np.float64)  # [n_s, tb-ta]
+            vol_g = data.grid("volume", ta, tb, chunk_sids, dtype=np.float64)
+            valid_g = data.grid("valid", ta, tb, chunk_sids).astype(bool)
+            ts_slice = timeline[ta:tb]
+            for i in range(len(chunk_sids)):
+                m = valid_g[i]
+                if m.any():
+                    cl_parts[i].append(close_g[i][m])
+                    vo_parts[i].append(vol_g[i][m])
+                    ts_parts[i].append(ts_slice[m])
+            del close_g, vol_g, valid_g
+        for i, sid in enumerate(chunk_sids):
+            if not ts_parts[i]:
+                continue
+            ts = np.concatenate(ts_parts[i])
+            if len(ts) < 2:
+                continue
+            yield int(sid), np.concatenate(cl_parts[i]), np.concatenate(vo_parts[i]), ts
+
+
+def iter_label_chunks(data, index_close: np.ndarray | None = None, symbol_chunk: int = 64, progress: bool = True):
+    """Yield label DataFrames for consecutive groups of symbols (bounded peak RAM).
+
+    Two passes over the per-stock daily summaries (each kept in RAM only as tiny calendar-length accumulators):
+    pass 1 computes the equal-weight market daily return and afternoon 1-min return series; pass 2 recomputes each
+    stock's labels plus ``beta_20d`` / ``beta_120min`` (and ``beta_20d_idx`` when ``index_close`` is given, aligned to
+    the trading calendar) and yields them in symbol order.
+    """
     timeline = data.timeline
     calendar = np.unique(timeline // 1_000_000)
-    frames, daily, minute = [], [], []
-    minute_sum, minute_count = np.zeros((2, len(calendar), max(MINUTES)))
-    for s in tqdm(range(data.num_symbols), desc="labels"):
-        a, b = data.symbol_range(s)
-        if b - a < 2:
-            continue
-        bars = data.read(a, b, ["close", "volume"], dtype=np.float64)
-        close, volume = np.where(bars[:, 0] > 0, bars[:, 0], np.nan), bars[:, 1]
-        ts = timeline[np.asarray(data.time_ids[a:b])]
-        date = ts // 1_000_000
-        starts = np.flatnonzero(np.r_[True, date[1:] != date[:-1]])
-        ends = np.r_[starts[1:], len(date)]
-        day_id = np.repeat(np.arange(len(starts)), ends - starts)
+    C = len(calendar)
+    all_sids = np.arange(data.num_symbols, dtype=np.int64)
 
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ret = np.r_[np.nan, close[1:] / close[:-1] - 1]
-        valid = np.isfinite(ret)
-        r = np.where(valid, ret, 0.0)
-        count = np.add.reduceat(valid.astype(np.int64), starts).astype(np.float64)
-        sum_r = np.add.reduceat(r, starts)
-        sum_r2 = np.add.reduceat(r * r, starts)
+    day_cnt = np.zeros(C, dtype=np.float64)
+    day_sum = np.zeros(C, dtype=np.float64)
+    minute_sum = np.zeros((C, max(MINUTES)), dtype=np.float64)
+    minute_count = np.zeros((C, max(MINUTES)), dtype=np.float64)
+    batches = range(0, data.num_symbols, symbol_chunk)
+    desc = "labels pass 1/2"
+    it = tqdm(batches, desc=desc) if progress else batches
+    for s0 in it:
+        sids = all_sids[s0 : s0 + symbol_chunk]
+        for s, cl, vo, ts in _iter_stock_bars(data, sids):
+            day, day_idx, _, own_ret_clip, r_pm = _stock_day_labels(cl, vo, ts, calendar)
+            ok = np.isfinite(own_ret_clip)
+            day_cnt += np.bincount(day_idx[ok], minlength=C)
+            day_sum += np.bincount(day_idx[ok], weights=own_ret_clip[ok], minlength=C)
+            minute_sum[day_idx] += np.nan_to_num(r_pm)
+            minute_count[day_idx] += np.isfinite(r_pm)
 
-        day = date[starts]
-        day_idx = np.searchsorted(calendar, day)
-        day_close = close[ends - 1]
-        day_max, day_min = np.fmax.reduceat(close, starts), np.fmin.reduceat(close, starts)
-        day_mdd = np.fmax.reduceat(1 - close / pd.Series(close).groupby(day_id).cummax().to_numpy(), starts)
-        day_volume = np.add.reduceat(volume, starts)
-        day_volume = np.where(day_volume > 0, day_volume, np.nan)
-        cum_volume = np.cumsum(volume)
-        open_volume = cum_volume[np.minimum(starts + 30, ends) - 1] - cum_volume[starts] + volume[starts]
-        open_share = np.where(ends - starts >= MIN_BARS_PER_DAY, open_volume / day_volume, np.nan)
-        day_ret = _ahead(day_close, 1, day_idx) / day_close - 1  # day t+1's return, at row t
-        day_ret = np.where(np.abs(day_ret) <= MAX_DAILY_MOVE, day_ret, np.nan)
-
-        stats = (count, sum_r, sum_r2)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            labels = {
-                "return_1d_delay_1d": _ahead(day_close, 2, day_idx) / _ahead(day_close, 1, day_idx) - 1,
-                "return_5d_delay_1d": _ahead(day_close, 6, day_idx) / _ahead(day_close, 1, day_idx) - 1,
-                "return_20d_delay_1d": _ahead(day_close, 21, day_idx) / _ahead(day_close, 1, day_idx) - 1,
-                "jump_1d": np.where(np.isfinite(day_ret), (np.abs(day_ret) >= JUMP_MOVE).astype(np.float64), np.nan),
-                "volatility_1d": _realized_vol(stats, range(1, 2), day_idx),
-                "volatility_5d": _realized_vol(stats, range(1, 6), day_idx),
-                "max_drawdown_5d": _max_drawdown(day_close, day_max, day_min, day_mdd, range(1, 6), day_idx),
-                "volume_ratio_1d": _ahead(day_volume, 1, day_idx) / day_volume,
-                "volume_5d": sum(_ahead(day_volume, k, day_idx) for k in range(1, 6)) / 5 / day_volume,
-                "open_volume_share_1d": _ahead(open_share, 1, day_idx),
-            }
-            # same-day labels of the MIDDAY_TIME decision
-            window, after, before = _after_bar(close, volume, ts % 1_000_000, day_id, MIDDAY_TIME, max(MINUTES))
-            r = window[:, 1:] / window[:, :-1] - 1
-            for k in MINUTES:
-                ok = np.isfinite(r[:, :k]).all(axis=1)
-                labels[f"return_{k}min"] = np.where(ok, window[:, k] / window[:, 0] - 1, np.nan)
-                labels[f"return_skip1_{k}min"] = np.where(ok, window[:, k] / window[:, 1] - 1, np.nan)
-                labels[f"volatility_{k}min"] = np.where(ok, r[:, :k].std(axis=1), np.nan)
-                labels[f"volume_{k}min"] = np.where(before > 0, after[:, :k].mean(axis=1) / before, np.nan)
-            share = _volume_profile(volume, ts % 1_000_000, day_id)
-            profile = pd.DataFrame(share).rolling(PROFILE_DAYS).mean().to_numpy()  # days t-19 .. t, known at t
-            for k in range(PROFILE_BINS):
-                labels[f"volume_profile_{k + 1}"] = np.log(_ahead(share[:, k], 1, day_idx) / profile[:, k])
-                labels[f"volume_profile_avg_{k + 1}"] = profile[:, k]
-        frame = pd.DataFrame({k: v.astype(np.float32) for k, v in labels.items()})
-        frame.insert(0, "date", day.astype(np.int32))
-        frame.insert(0, "symbol", data.symbols[s])
-        frames.append(frame)
-        # day t's own return, at row t, for the market series and beta
-        own_ret = np.full(len(day), np.nan)
-        own_ret[1:] = day_ret[:-1]
-        daily.append((day_idx, np.clip(own_ret, -MAX_DAILY_MOVE, MAX_DAILY_MOVE)))
-        r = np.clip(r, -MAX_DAILY_MOVE, MAX_DAILY_MOVE).astype(np.float32)  # the afternoon 1-min returns
-        minute_sum[day_idx] += np.nan_to_num(r)
-        minute_count[day_idx] += np.isfinite(r)
-        minute.append(r)
-
-    # equal-weight market return per calendar day, then each stock's forward beta on it
-    all_idx, all_ret = (np.concatenate(v) for v in zip(*daily, strict=True))
-    ok = np.isfinite(all_ret)
-    total = np.bincount(all_idx[ok], minlength=len(calendar))
-    sums = np.bincount(all_idx[ok], weights=all_ret[ok], minlength=len(calendar))
-    market = np.where(total > 0, sums / np.maximum(total, 1), np.nan)
-    for frame, (day_idx, ret) in zip(frames, daily, strict=True):
-        frame["beta_20d"] = _beta(ret, market[day_idx], range(1, 21), day_idx).astype(np.float32)
-    # the same for the afternoon 1-min returns after MIDDAY_TIME, and each stock's same-day beta on them
+    market = np.where(day_cnt > 0, day_sum / np.maximum(day_cnt, 1), np.nan)
     with np.errstate(divide="ignore", invalid="ignore"):
         minute_market = np.where(minute_count > 0, minute_sum / minute_count, np.nan)
-    for frame, (day_idx, _), r in zip(frames, daily, minute, strict=True):
-        k = max(MINUTES)
-        frame[f"beta_{k}min"] = _minute_beta(r, minute_market[day_idx], k * 5 // 6).astype(np.float32)
-    return pd.concat(frames, ignore_index=True)
+        idx_ret = np.r_[np.nan, index_close[1:] / index_close[:-1] - 1] if index_close is not None else None
+
+    it2 = tqdm(batches, desc="labels pass 2/2") if progress else batches
+    for s0 in it2:
+        sids = all_sids[s0 : s0 + symbol_chunk]
+        frames = []
+        for s, cl, vo, ts in _iter_stock_bars(data, sids):
+            day, day_idx, labels, own_ret_clip, r_pm = _stock_day_labels(cl, vo, ts, calendar)
+            frame = pd.DataFrame({k: v.astype(np.float32) for k, v in labels.items()})
+            frame["beta_20d"] = _beta(own_ret_clip, market[day_idx], range(1, 21), day_idx).astype(np.float32)
+            k = max(MINUTES)
+            frame[f"beta_{k}min"] = _minute_beta(r_pm, minute_market[day_idx], k * 5 // 6).astype(np.float32)
+            if idx_ret is not None:
+                frame["beta_20d_idx"] = _beta(own_ret_clip, idx_ret[day_idx], range(2, 22), day_idx).astype(np.float32)
+            frame.insert(0, "date", day.astype(np.int32))
+            frame.insert(0, "symbol", data.symbols[s])
+            frames.append(frame)
+        if frames:
+            yield pd.concat(frames, ignore_index=True)
+
+
+def load_index_close(path: str, calendar: np.ndarray) -> np.ndarray:
+    """Daily index closes aligned to ``calendar`` from a CSV/parquet with columns ``date`` (YYYYMMDD) and ``close``."""
+    if str(path).endswith((".parquet", ".pq")):
+        df = pd.read_parquet(path)
+    else:
+        df = pd.read_csv(path)
+    df = df[["date", "close"]].dropna().sort_values("date")
+    dates = df["date"].to_numpy(dtype=np.int64)
+    closes = df["close"].to_numpy(dtype=np.float64)
+    pos = np.searchsorted(dates, calendar)
+    in_range = pos < len(dates)
+    exact = np.zeros(len(calendar), dtype=bool)
+    exact[in_range] = dates[pos[in_range]] == calendar[in_range]
+    out = np.full(len(calendar), np.nan)
+    out[exact] = closes[pos[exact]]
+    return out
+
+
+def write_labels(data, out: Path, index_closes_path: str | None = None, symbol_chunk: int = 64) -> tuple[int, int]:
+    """Stream labels to ``out`` parquet atomically in symbol chunks (bounded RAM); returns ``(n_rows, n_symbols)``."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + f".tmp-{os.getpid()}")
+    index_close = None
+    if index_closes_path is not None:
+        calendar = np.unique(data.timeline // 1_000_000)
+        index_close = load_index_close(index_closes_path, calendar)
+    writer = None
+    n_rows, n_symbols = 0, set()
+    cols: list[str] = []
+    cols_sum = cols_sq = cols_cnt = cols_min = cols_max = None
+    try:
+        for chunk in iter_label_chunks(data, index_close=index_close, symbol_chunk=symbol_chunk):
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                writer = pq.ParquetWriter(str(tmp), table.schema, compression="snappy")
+                cols = [c for c in chunk.columns if c not in ("symbol", "date")]
+                cols_sum = np.zeros(len(cols))
+                cols_sq = np.zeros(len(cols))
+                cols_cnt = np.zeros(len(cols), dtype=np.int64)
+                cols_min = np.full(len(cols), np.inf)
+                cols_max = np.full(len(cols), -np.inf)
+            writer.write_table(table)
+            arr = chunk[cols].to_numpy(dtype=np.float64)
+            ok = np.isfinite(arr)
+            arr0 = np.where(ok, arr, 0.0)
+            cols_sum += arr0.sum(axis=0)
+            cols_sq += (arr0 * arr0).sum(axis=0)
+            cols_cnt += ok.sum(axis=0)
+            cols_min = np.fmin(cols_min, np.where(ok, arr, np.inf).min(axis=0))
+            cols_max = np.fmax(cols_max, np.where(ok, arr, -np.inf).max(axis=0))
+            n_rows += len(chunk)
+            n_symbols.update(chunk["symbol"].unique().tolist())
+            del chunk, table, arr
+            gc.collect()
+        if writer is not None:
+            writer.close()
+            writer = None
+        os.replace(tmp, out)
+    finally:
+        if writer is not None:
+            writer.close()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+    print(f"{n_rows} rows, {len(n_symbols)} symbols -> {out}")
+    if cols:
+        mean = cols_sum / np.maximum(cols_cnt, 1)
+        std = np.sqrt(np.maximum(cols_sq / np.maximum(cols_cnt, 1) - mean**2, 0))
+        summary = pd.DataFrame(
+            {"count": cols_cnt, "mean": mean, "std": std, "min": cols_min, "max": cols_max}, index=cols
+        )
+        print(summary.to_string(float_format=lambda v: f"{v:.6g}"))
+    return n_rows, len(n_symbols)
+
+
+def compute_labels(data, index_close: np.ndarray | None = None) -> pd.DataFrame:
+    """In-memory labels (for small datasets / tests); use ``write_labels`` for full-market runs."""
+    return pd.concat(list(iter_label_chunks(data, index_close=index_close)), ignore_index=True)
 
 
 # ---- embeddings -----------------------------------------------------------------------------------
@@ -464,16 +641,106 @@ def _stack_panels(online: np.ndarray, panels: list[np.ndarray], device) -> tuple
     return z, mask
 
 
+class SpillWorkspace:
+    """Temporary on-disk backing for memmap accumulators, removed by ``cleanup()`` once callers finish."""
+
+    def __init__(self, root: Path | str | None = None):
+        if root is not None:
+            Path(root).mkdir(parents=True, exist_ok=True)
+        self.dir = Path(tempfile.mkdtemp(prefix="mcjepa_spill_", dir=None if root is None else str(root)))
+        self.files: list[Path] = []
+
+    def track(self, path: Path) -> Path:
+        self.files.append(path)
+        return path
+
+    def array(self, name: str, shape: tuple[int, ...], dtype) -> np.memmap:
+        from numpy.lib.format import open_memmap
+
+        path = self.track(self.dir / f"{name}.npy")
+        mm = open_memmap(str(path), mode="w+", dtype=dtype, shape=shape)
+        mm.flush()
+        del mm
+        return np.load(path, mmap_mode="r+")
+
+    def cleanup(self):
+        for p in self.files:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            self.dir.rmdir()
+        except OSError:
+            pass
+
+
+class SpillAccumulator:
+    """Collects variable-batch arrays and materializes a single memmap on disk via bounded RAM blocks."""
+
+    def __init__(self, dtype, tail: tuple[int, ...], ws: SpillWorkspace, name: str, spill_rows: int = 262144):
+        self.dtype = np.dtype(dtype)
+        self.tail = tail
+        self.ws = ws
+        self.name = name
+        self.spill_rows = spill_rows
+        self.buf: list[np.ndarray] = []
+        self.buf_rows = 0
+        self.parts: list[Path] = []
+        self.total_rows = 0
+
+    def append(self, arr: np.ndarray):
+        arr = np.asarray(arr, dtype=self.dtype)
+        self.buf.append(arr)
+        self.buf_rows += len(arr)
+        self.total_rows += len(arr)
+        if self.buf_rows >= self.spill_rows:
+            self._flush()
+
+    def _flush(self):
+        if not self.buf:
+            return
+        block = np.concatenate(self.buf, axis=0)
+        path = self.ws.dir / f"{self.name}_part{len(self.parts)}.npy"
+        np.save(path, block)
+        self.ws.track(path)
+        self.parts.append(path)
+        self.buf.clear()
+        self.buf_rows = 0
+        del block
+
+    def finalize(self) -> np.ndarray:
+        from numpy.lib.format import open_memmap
+
+        self._flush()
+        out_path = self.ws.track(self.ws.dir / f"{self.name}_out.npy")
+        mm = open_memmap(str(out_path), mode="w+", dtype=self.dtype, shape=(self.total_rows, *self.tail))
+        pos = 0
+        for p in self.parts:
+            part = np.load(p, mmap_mode="r")
+            mm[pos : pos + len(part)] = part
+            pos += len(part)
+            del part
+        mm.flush()
+        self.parts.clear()
+        return np.load(out_path, mmap_mode="r")
+
+
 @torch.no_grad()
 def pool_by_date(
-    model, online: np.ndarray, date: np.ndarray, panel_size: int | None = None, seed: int = 0
+    model, online: np.ndarray, date: np.ndarray, panel_size: int | None = None, seed: int = 0, ws: SpillWorkspace | None = None
 ) -> dict[str, np.ndarray]:
     """Panel summaries of each date's cross-section of ``online`` states: ``market`` m and ``peer`` m_-i (if any),
     pooled over the panels of ``date_panels``."""
     device = next(model.parameters()).device
-    out = {"market": np.zeros_like(online)}
-    if model.config.use_peer_context:
-        out["peer"] = np.zeros_like(online)
+    if ws is not None:
+        out = {"market": ws.array("market", online.shape, online.dtype)}
+        if model.config.use_peer_context:
+            out["peer"] = ws.array("peer", online.shape, online.dtype)
+    else:
+        out = {"market": np.zeros_like(online)}
+        if model.config.use_peer_context:
+            out["peer"] = np.zeros_like(online)
     for panels in tqdm(date_panels(date, panel_size, seed), desc="pool"):
         z, mask = _stack_panels(online, panels, device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
@@ -488,11 +755,11 @@ def pool_by_date(
 
 @torch.no_grad()
 def mix_by_date(
-    model, online: np.ndarray, date: np.ndarray, panel_size: int | None = None, seed: int = 0
+    model, online: np.ndarray, date: np.ndarray, panel_size: int | None = None, seed: int = 0, ws: SpillWorkspace | None = None
 ) -> dict[str, np.ndarray]:
     """``mixed``: the panel mixer's states of each date's ``online`` states, over the panels of ``date_panels``."""
     device = next(model.parameters()).device
-    out = np.zeros_like(online)
+    out = ws.array("mixed", online.shape, online.dtype) if ws is not None else np.zeros_like(online)
     for panels in tqdm(date_panels(date, panel_size, seed), desc="mix"):
         z, mask = _stack_panels(online, panels, device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
@@ -505,55 +772,90 @@ def mix_by_date(
 @torch.no_grad()
 def compute_embeddings(
     model,
-    dataset: StockSeriesDataset | CrossSectionSeriesDataset,
+    dataset: StockSeriesDataset | StockSeriesDatasetV4 | CrossSectionSeriesDataset,
     batch_size: int,
     num_workers: int,
     encode_kwargs: dict | None = None,
     panel_size: int | None = None,
     seed: int = 0,
+    workspace: SpillWorkspace | None = None,
+    encode_chunk: int = 512,
 ) -> dict[str, np.ndarray]:
     """Per-window features at every decision time; ``model=None`` skips ``online`` (model-free features only).
-    A v4 ``CrossSectionSeriesDataset`` is batched one decision time (all its stocks) at a time, not ``batch_size``."""
+    A v4 ``CrossSectionSeriesDataset`` is batched one decision time (all its stocks) at a time, not ``batch_size``.
+
+    Accumulators spill to ``workspace`` memmaps on disk so full-market embedding runs never build ``np.concatenate``
+    copies in RAM (``ws`` cleanup is the caller's job after saving)."""
     device = next(model.parameters()).device if model is not None else torch.device("cpu")
     if isinstance(dataset, CrossSectionSeriesDataset):
         loader = DataLoader(
-            dataset, batch_size=1, num_workers=num_workers, collate_fn=dataset.collate_fn, pin_memory=True
+            dataset, batch_size=1, num_workers=num_workers, collate_fn=dataset.collate_fn, pin_memory=False
         )
     else:
         loader = DataLoader(
-            dataset, batch_size=batch_size, num_workers=num_workers, collate_fn=series_collate_fn, pin_memory=True
+            dataset, batch_size=batch_size, num_workers=num_workers, collate_fn=series_collate_fn, pin_memory=False
         )
-    keys = ("symbol_id", "date", "hand", "hand_norm", "stats") + (("online",) if model is not None else ())
-    out = {k: [] for k in keys}
-    for batch in tqdm(loader, desc="embed"):
-        context, mask = batch["context"].to(device, non_blocking=True), batch["symbol_mask"].to(device)
+    own_ws = workspace is None
+    ws = workspace or SpillWorkspace()
+    try:
+        acc: dict[str, SpillAccumulator] = {
+            "date": SpillAccumulator(np.int32, (), ws, "date"),
+            "symbol_id": SpillAccumulator(np.int64, (), ws, "symbol_id"),
+        }
         if model is not None:
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                scale = {"mean": batch["mean"].to(device), "std": batch["std"].to(device)}
-                daily = batch["daily"].to(device) if "daily" in batch else None  # with model.daily_lookback
-                fund = (
-                    batch["fund"].to(device)
-                    if "fund" in batch and getattr(model.config, "fund_features", 0) > 0
-                    else None
-                )
-                online = model.encode(context, mask, **scale, daily=daily, fund=fund, **(encode_kwargs or {}))[0][:, 0]
-            out["online"].append(online.float().cpu().numpy().astype(np.float16))
-        window, mean, std = context[:, 0].float(), batch["mean"][:, 0].to(device), batch["std"][:, 0].to(device)
-        out["hand"].append(handcrafted(window, mean, std, dataset.features).cpu().numpy().astype(np.float32))
-        out["hand_norm"].append(handcrafted_norm(window, dataset.features).cpu().numpy().astype(np.float32))
-        out["stats"].append(window_stats(mean, std).cpu().numpy().astype(np.float32))
-        out["symbol_id"].append(batch["symbol_ids"][:, 0].numpy())
-        out["date"].append((batch["timestamp"] // 1_000_000).numpy())
-    arrays = {k: np.concatenate(v) for k, v in out.items()}
-    arrays["symbol"] = np.asarray(dataset.data.symbols)[arrays.pop("symbol_id")]
-    arrays["date"] = arrays["date"].astype(np.int32)
-    if model is not None and getattr(model, "peer_pooler", None) is not None:
-        arrays.update(pool_by_date(model, arrays["online"], arrays["date"], panel_size, seed))
-        arrays["panel_size"] = np.asarray(panel_size or 0)  # 0: whole date; a scalar, dropped by ``probe``
-    if model is not None and getattr(model, "panel_mixer", None) is not None:
-        arrays.update(mix_by_date(model, arrays["online"], arrays["date"], panel_size, seed))
-        arrays["panel_size"] = np.asarray(panel_size or 0)
-    return arrays
+            hidden = model.config.hidden_size
+            acc["online"] = SpillAccumulator(np.float16, (hidden,), ws, "online")
+        for batch in tqdm(loader, desc="embed"):
+            context, mask = batch["context"].to(device, non_blocking=True), batch["symbol_mask"].to(device)
+            if model is not None:
+                online_parts = []
+                # chunk along panel dim B: a v4 decision time can hold ~5000 stocks, and encoding all of them
+                # in one pass overflows T4 16 GiB attention activations; online CLS is per-stock so chunking is exact
+                for a in range(0, context.shape[0], encode_chunk):
+                    b = min(a + encode_chunk, context.shape[0])
+                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                        scale = {"mean": batch["mean"][a:b].to(device), "std": batch["std"][a:b].to(device)}
+                        daily = batch["daily"][a:b].to(device) if "daily" in batch else None
+                        fund = (
+                            batch["fund"][a:b].to(device)
+                            if "fund" in batch and getattr(model.config, "fund_features", 0) > 0
+                            else None
+                        )
+                        z = model.encode(
+                            context[a:b], mask[a:b], **scale, daily=daily, fund=fund, **(encode_kwargs or {})
+                        )[0][:, 0]
+                    online_parts.append(z.float().cpu().numpy().astype(np.float16))
+                acc["online"].append(np.concatenate(online_parts, axis=0) if len(online_parts) > 1 else online_parts[0])
+            window, mean, std = context[:, 0].float(), batch["mean"][:, 0].to(device), batch["std"][:, 0].to(device)
+            hand = handcrafted(window, mean, std, dataset.features).cpu().numpy().astype(np.float32)
+            hand_norm = handcrafted_norm(window, dataset.features).cpu().numpy().astype(np.float32)
+            stats = window_stats(mean, std).cpu().numpy().astype(np.float32)
+            for name, arr in (("hand", hand), ("hand_norm", hand_norm), ("stats", stats)):
+                if name not in acc:
+                    acc[name] = SpillAccumulator(arr.dtype, (arr.shape[1],), ws, name)
+                acc[name].append(arr)
+            acc["symbol_id"].append(batch["symbol_ids"][:, 0].numpy())
+            acc["date"].append((batch["timestamp"] // 1_000_000).numpy())
+        arrays = {k: a.finalize() for k, a in acc.items()}
+        symbol_ids = arrays.pop("symbol_id")
+        n_sym = len(dataset.data.symbols)
+        width = max(len(str(s)) for s in dataset.data.symbols) if n_sym else 1
+        symbol_mm = ws.array("symbol", (len(symbol_ids),), np.dtype(f"<U{width}"))
+        sym_table = np.asarray(dataset.data.symbols, dtype=f"<U{width}")
+        for i in range(0, len(symbol_ids), 1 << 20):
+            symbol_mm[i : i + (1 << 20)] = sym_table[symbol_ids[i : i + (1 << 20)]]
+        del symbol_ids
+        arrays["symbol"] = symbol_mm
+        if model is not None and getattr(model, "peer_pooler", None) is not None:
+            arrays.update(pool_by_date(model, arrays["online"], arrays["date"], panel_size, seed, ws=ws))
+            arrays["panel_size"] = np.asarray(panel_size or 0)  # 0: whole date; a scalar, dropped by ``probe``
+        if model is not None and getattr(model, "panel_mixer", None) is not None:
+            arrays.update(mix_by_date(model, arrays["online"], arrays["date"], panel_size, seed, ws=ws))
+            arrays["panel_size"] = np.asarray(panel_size or 0)
+        return arrays
+    except Exception:
+        ws.cleanup()
+        raise
 
 
 def save_npz(out: Path, arrays: dict[str, np.ndarray], decision_time: int | None = None):
@@ -695,10 +997,39 @@ def gather_rows(
     return out
 
 
+def label_end_dates(dates: np.ndarray, task: str, calendar: np.ndarray, embargo_days: int = 0) -> np.ndarray:
+    """Calendar date of the last trading day touched by a label of decision ``dates``, plus ``embargo_days``.
+
+    Dates whose label window extends beyond the known ``calendar`` get a sentinel far in the future so bounded
+    splits (train, eval) drop them rather than letting an unverified tail leak across the boundary.
+    """
+    if len(calendar) == 0:
+        return np.full(len(dates), 99991231, dtype=np.int64)
+    offset = TASK_LABEL_END_DAYS[task] + int(embargo_days)
+    pos = np.searchsorted(calendar, dates)
+    pos = np.clip(pos, 0, max(len(calendar) - 1, 0))
+    end = pos + offset
+    return np.where(end < len(calendar), calendar[np.minimum(end, max(len(calendar) - 1, 0))], 99991231)
+
+
 def probe_splits(
-    emb: dict[str, np.ndarray], label: np.ndarray, task: str, features: str, train_start: int, device: torch.device
+    emb: dict[str, np.ndarray],
+    label: np.ndarray,
+    task: str,
+    features: str,
+    train_start: int,
+    device: torch.device,
+    purge: bool = True,
+    embargo_days: int = 0,
+    calendar: np.ndarray | None = None,
 ) -> dict[str, dict]:
-    """Train / eval / test rows of ``emb`` (sorted by date) with finite features and label, and their targets."""
+    """Train / eval / test rows of ``emb`` (sorted by date) with finite features and label, and their targets.
+
+    With ``purge`` (default), a row is only assigned to a split ``[lo, hi)`` when its label's last trading day
+    (``TASK_LABEL_END_DAYS`` + ``embargo_days`` market trading days after its decision date) is strictly before
+    ``hi``. Previously decision dates alone were used, letting 20d/60d label windows of late-June / late-December
+    decisions overlap into eval / test returns.
+    """
     date = emb["date"]
     parts = [emb[name] for name in features.split("+")]  # never concatenated: 35 GB at 2560 fp16 dims
     keep = np.isfinite(label)
@@ -706,6 +1037,8 @@ def probe_splits(
         for i in range(0, len(part), FEATURE_CHUNK):
             keep[i : i + FEATURE_CHUNK] &= np.isfinite(part[i : i + FEATURE_CHUNK]).all(axis=1)
     bounds = {"train": (train_start, EVAL_START), "eval": (EVAL_START, TEST_START), "test": (TEST_START, TEST_END)}
+    if calendar is None:
+        calendar = np.unique(date)
     scale = None
     if TASKS[task][1] == "xs_cond":
         # realized market of each row's label window: the date's equal-weight mean label (clipped like beta_20d)
@@ -717,9 +1050,13 @@ def probe_splits(
         keep &= np.isfinite(market)
         scale = np.nan_to_num(market)  # features followed by features x market
 
+    ends = label_end_dates(date, task, calendar, embargo_days) if purge else None
     data = {}
     for name, (lo, hi) in bounds.items():
-        rows = np.flatnonzero(keep & (date >= lo) & (date < hi))
+        mask = keep & (date >= lo) & (date < hi)
+        if ends is not None:
+            mask &= ends < hi
+        rows = np.flatnonzero(mask)
         if len(rows) == 0:
             continue
         days = Days(torch.from_numpy(date[rows]).to(device))
@@ -771,10 +1108,14 @@ def probe_result(
     return result
 
 
-def run_probe(emb: dict[str, np.ndarray], label: np.ndarray, task: str, features: str, train_start: int) -> dict:
+def run_probe(
+    emb: dict[str, np.ndarray], label: np.ndarray, task: str, features: str, train_start: int, **split_kwargs
+) -> dict:
     """Ridge probe; ``emb`` rows sorted by date, ``label`` aligned with them."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    data = probe_splits(emb, label, task, features, train_start, device)
+    data = probe_splits(emb, label, task, features, train_start, device, **split_kwargs)
+    if "train" not in data or "eval" not in data:
+        return None
     train = data["train"]
     x_mean, x_std = train["x"].mean(dim=0), train["x"].std(dim=0) + 1e-6
     for split in data.values():
@@ -784,7 +1125,9 @@ def run_probe(emb: dict[str, np.ndarray], label: np.ndarray, task: str, features
     w, b = ridge_path(train["x"], train["target"], alphas)
     binary = TASKS[task][1] == "binary"
     eval_pred = data["eval"]["x"] @ w.T + b
-    best = int(np.nanargmax([eval_metric(data["eval"], eval_pred[:, k], task) for k in range(len(alphas))]))
+    # eval_metric can be all-NaN on small cross-sections (<20 stocks/date in Days.corr): fall back to alpha[0]
+    eval_scores = [eval_metric(data["eval"], eval_pred[:, k], task) for k in range(len(alphas))]
+    best = int(np.argmax([s if np.isfinite(s) else -np.inf for s in eval_scores]))
     for split in data.values():
         split["pred"] = split["x"] @ w[best] + b[best]
     return probe_result(emb, data, task, features, binary, dim=train["x"].shape[1], alpha=alphas[best])
@@ -812,6 +1155,7 @@ def run_gbdt_probe(
     max_rounds: int = 2000,
     step: int = 50,
     patience: int = 200,
+    **split_kwargs,
 ) -> dict:
     """LightGBM probe on the CPU, the nonlinear counterpart of ``run_probe`` on the same splits and targets.
 
@@ -820,7 +1164,9 @@ def run_gbdt_probe(
     """
     import lightgbm as lgb
 
-    data = probe_splits(emb, label, task, features, train_start, torch.device("cpu"))
+    data = probe_splits(emb, label, task, features, train_start, torch.device("cpu"), **split_kwargs)
+    if "train" not in data or "eval" not in data:
+        return None
     binary = TASKS[task][1] == "binary"
     x = {name: split["x"].numpy() for name, split in data.items()}
     train_set = lgb.Dataset(x["train"], data["train"]["target"].numpy(), free_raw_data=False)
@@ -842,7 +1188,7 @@ def run_gbdt_probe(
             raw += booster.predict(x["eval"], start_iteration=done, num_iteration=k - done, raw_score=True)
             done = k
             metric = eval_metric(data["eval"], torch.from_numpy(raw), task)
-            if metric > best[0]:
+            if best[3] is None or (np.isfinite(metric) and metric > best[0]):
                 best = (metric, n, k, booster)
     _, n, k, booster = best
     for name, split in data.items():
@@ -874,15 +1220,23 @@ def time_suffix(decision_time: int) -> str:
 
 
 @cli.command()
-@click.option("--prefix", required=True, help="v3 mmap prefix (without .bin/.idx)")
+@click.option("--prefix", required=True, help="v3 or v4 mmap prefix (without .bin/.idx)")
 @click.option("--out", required=True, type=click.Path(dir_okay=False, path_type=Path))
-def labels(prefix: str, out: Path):
-    """Daily labels of every task for every (symbol, date)."""
-    df = compute_labels(MMapIndexedDatasetV3(prefix))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(out, index=False)
-    print(f"{len(df)} rows, {df.symbol.nunique()} symbols -> {out}")
-    print(df[[column for column, _ in TASKS.values()]].describe().T.to_string())
+@click.option(
+    "--index-closes",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help="optional CSV/parquet of daily index closes (columns date,close) to build beta_20d_idx",
+)
+@click.option("--symbol-chunk", default=64, show_default=True, help="symbols processed per pass-2 write chunk")
+def labels(prefix: str, out: Path, index_closes: str | None, symbol_chunk: int):
+    """Daily labels of every task for every (symbol, date), streamed from a v3 or v4 mmap (bounded RAM).
+
+    ``beta_20d_idx`` is only written when ``--index-closes`` is given; the summary table only lists columns
+    actually written (previously it referenced beta_20d_idx unconditionally and crashed after writing).
+    """
+    data = v4_index.MMapIndexedDatasetV4(prefix) if is_v4(prefix) else MMapIndexedDatasetV3(prefix)
+    write_labels(data, out, index_closes_path=index_closes, symbol_chunk=symbol_chunk)
 
 
 def is_v4(prefix: str) -> bool:
@@ -904,7 +1258,7 @@ def is_v4(prefix: str) -> bool:
 @click.option("--random-init", is_flag=True, help="untrained encoder with the checkpoint's architecture")
 @click.option("--seed", default=0, show_default=True)
 @click.option("--batch-size", default=4096, show_default=True)
-@click.option("--num-workers", default=10, show_default=True)
+@click.option("--num-workers", default=2, show_default=True)
 @click.option(
     "--readout",
     type=click.Choice(["cls", "mean", "last", "max"]),
@@ -922,7 +1276,12 @@ def embed(
     decision_time,
 ):  # fmt: skip
     """Frozen encoder states at every decision time."""
-    run_config = OmegaConf.load(checkpoint.parent / "config.yaml")
+    cfg_file = checkpoint / "config.yaml"
+    if not cfg_file.exists():
+        cfg_file = checkpoint.parent / "config.yaml"
+    if not cfg_file.exists() and (checkpoint / "run_config.yaml").exists():
+        cfg_file = checkpoint / "run_config.yaml"
+    run_config = OmegaConf.load(cfg_file)
     if random_init:
         torch.manual_seed(seed)
         model = AutoModel.from_config(AutoConfig.from_pretrained(checkpoint))
@@ -950,13 +1309,19 @@ def embed(
     if getattr(model, "peer_pooler", None) is not None or getattr(model, "panel_mixer", None) is not None:
         print(f"pooling / mixing panels of {panel_size or 'all'} stocks per date")
     encode_kwargs = {"readout": readout} if readout else None
-    arrays = compute_embeddings(model, dataset, batch_size, num_workers, encode_kwargs, panel_size, seed)
-    name = (
-        "embeddings" + (f"-{readout}" if readout else "") + time_suffix(decision_time)
-        + ("-random-init" if random_init else "")
-    )  # fmt: skip
-    out = out or checkpoint / "probe" / f"{name}.npz"
-    save_npz(out, arrays, decision_time)
+    ws = SpillWorkspace(out.parent if out else checkpoint / "probe")
+    try:
+        arrays = compute_embeddings(
+            model, dataset, batch_size, num_workers, encode_kwargs, panel_size, seed, workspace=ws
+        )
+        name = (
+            "embeddings" + (f"-{readout}" if readout else "") + time_suffix(decision_time)
+            + ("-random-init" if random_init else "")
+        )  # fmt: skip
+        out = out or checkpoint / "probe" / f"{name}.npz"
+        save_npz(out, arrays, decision_time)
+    finally:
+        ws.cleanup()
 
 
 @cli.command("window-features")
@@ -970,8 +1335,9 @@ def embed(
 @click.option("--num-workers", default=10, show_default=True)
 @decision_time_option
 def window_features(prefix, lookback, out: Path, bar_features, start, end, batch_size, num_workers, decision_time):
-    """Model-free features (``hand``, ``hand_norm``, ``stats``) of every decision-time window, on the CPU."""
-    dataset = StockSeriesDataset(
+    """Model-free features (``hand``, ``hand_norm``, ``stats``) of every decision-time window, on the CPU (v3 or v4)."""
+    cls = StockSeriesDatasetV4 if is_v4(prefix) else StockSeriesDataset
+    dataset = cls(
         data_prefix=prefix,
         features=bar_features.split(","),
         lookback=lookback,
@@ -980,24 +1346,46 @@ def window_features(prefix, lookback, out: Path, bar_features, start, end, batch
         end_timestamp=end * 1_000_000,
     )
     print(f"{len(dataset)} windows")
-    arrays = compute_embeddings(None, dataset, batch_size, num_workers)
-    save_npz(out, arrays, decision_time)
+    ws = SpillWorkspace(out.parent)
+    try:
+        arrays = compute_embeddings(None, dataset, batch_size, num_workers, workspace=ws)
+        save_npz(out, arrays, decision_time)
+    finally:
+        ws.cleanup()
 
 
 @cli.command("alpha158")
-@click.option("--prefix", required=True, help="v3 mmap prefix (without .bin/.idx)")
+@click.option("--prefix", required=True, help="v3 or v4 mmap prefix (without .bin/.idx)")
 @click.option("--out", required=True, type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--start", default=20190101, show_default=True, help="first decision date (YYYYMMDD)")
 @click.option("--end", default=TEST_END, show_default=True, help="decision dates before this (YYYYMMDD)")
-@click.option("--num-workers", default=16, show_default=True)
+@click.option("--num-workers", default=16, show_default=True, help="unused in streaming mode (kept for CLI compat)")
 @click.option("--history", type=int, default=None, help="trading days each row sees (4 = 960 bars); all if unset")
 def alpha158_features(prefix, out: Path, start, end, num_workers, history):
-    """Qlib Alpha158 of every (symbol, trading day) (``tools.baselines.alpha158``), robust-normalized on probe-train."""
-    arrays = alpha158.compute(prefix, start, end, num_workers, history)
-    fit = (arrays["date"] >= start) & (arrays["date"] < EVAL_START)
-    arrays["alpha158"] = alpha158.normalize(arrays["alpha158"], fit).astype(np.float16)
-    print(f"{len(arrays['date'])} rows x {arrays['alpha158'].shape[1]} features")
-    save_npz(out, arrays)
+    """Qlib Alpha158 of every (symbol, trading day), robust-normalized on probe-train (streaming, v3 or v4)."""
+    import shutil
+
+    del num_workers
+    arrays, tmp_dir = alpha158.compute_streaming(prefix, start, end, history, work_dir=out.parent)
+    try:
+        fit = (arrays["date"] >= start) & (arrays["date"] < EVAL_START)
+        alpha158.normalize_streaming(arrays["alpha158"], fit)
+        del fit
+        # cast to float16 in bounded blocks into a fresh memmap (normalize_streaming kept float32 precision)
+        from numpy.lib.format import open_memmap
+
+        half_path = tmp_dir / "alpha158_half.npy"
+        hm = open_memmap(str(half_path), mode="w+", dtype=np.float16, shape=arrays["alpha158"].shape)
+        src = arrays["alpha158"]
+        for a in range(0, len(src), 65536):
+            hm[a : a + 65536] = src[a : a + 65536]
+        hm.flush()
+        del hm, src
+        arrays["alpha158"] = np.load(half_path, mmap_mode="r")
+        print(f"{len(arrays['date'])} rows x {arrays['alpha158'].shape[1]} features")
+        save_npz(out, arrays)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @cli.command("kronos")
@@ -1108,19 +1496,41 @@ def moment_features(prefix, out: Path, name, lookback, channels, start, end, bat
 @click.option(
     "--all-preds", is_flag=True, help="save the test predictions of every task, not only PRED_TASKS (paired tests)"
 )
+@click.option("--purge/--no-purge", default=True, show_default=True, help="drop rows whose label window reaches the next split")
+@click.option("--embargo-days", default=0, show_default=True, help="extra market trading days embargoed after label end")
 def probe(
-    embeddings: Path, extra, labels_path, out_dir, tasks, feature_sets, train_start, model, gbdt_leaves, all_preds
+    embeddings: Path,
+    extra,
+    labels_path,
+    out_dir,
+    tasks,
+    feature_sets,
+    train_start,
+    model,
+    gbdt_leaves,
+    all_preds,
+    purge,
+    embargo_days,
 ):
     """Probes per task and feature set: hyperparameters picked on eval RankIC (jump: AUC, profile: MSE), scored on
     eval and test."""
-    emb = dict(np.load(embeddings, allow_pickle=False))
-    decision_time = npz_decision_time(emb)
-    emb = {k: v for k, v in emb.items() if v.ndim}  # drop scalar metadata such as panel_size
-    order = np.argsort(emb["date"], kind="stable")
-    emb = {k: v[order] for k, v in emb.items()}
+    import pyarrow.parquet as pq
+
+    used = None if feature_sets is None else {k for s in feature_sets.split(",") for k in s.split("+")}
+    with np.load(embeddings, allow_pickle=False) as z:
+        decision_time = npz_decision_time(z)
+        emb = {}
+        for k in z.files:
+            arr = z[k]
+            if arr.ndim and (k in ("symbol", "date") or used is None or k in used):
+                emb[k] = arr
+    if not np.all(np.diff(emb["date"]) >= 0):
+        order = np.argsort(emb["date"], kind="stable")
+        emb = {k: v[order] for k, v in emb.items()}
+        del order
+    gc.collect()
     # keys of --extra that --features uses (all when it is not given); each is read and joined one at a time, so a
     # wide extra (e.g. 2 x 35 GB of TimesFM states) costs one copy of the key in use on top of what is kept
-    used = None if feature_sets is None else {k for s in feature_sets.split(",") for k in s.split("+")}
     for path in extra:
         with np.load(path, allow_pickle=False) as more:
             # a daily feature counts as a day-end one: at an earlier decision time it would see the future
@@ -1135,6 +1545,8 @@ def probe(
                     if v.ndim:
                         emb[k] = v[rows]
                     del v
+            del index, rows
+            gc.collect()
     if feature_sets is None:
         sets = [s for s in FEATURE_SETS if all(k in emb for k in s.split("+"))]
         panel = "+".join(["online"] + [k for k in ("peer", "market") if k in emb])
@@ -1143,12 +1555,19 @@ def probe(
         if "mixed" in emb:
             sets += ["mixed", "mixed+hand"]
         feature_sets = ",".join(sets)
-    keys = pd.DataFrame({"symbol": emb["symbol"], "date": emb["date"]})
-    label_df = keys.merge(pd.read_parquet(labels_path), on=["symbol", "date"], how="left")
+    available_cols = pq.read_schema(labels_path).names
+    key_df = pd.read_parquet(labels_path, columns=["symbol", "date"])
+    calendar = np.sort(key_df["date"].unique())
+    label_index = pd.MultiIndex.from_arrays([key_df["symbol"].to_numpy(), key_df["date"].to_numpy()])
+    del key_df
+    label_rows = label_index.get_indexer(pd.MultiIndex.from_arrays([emb["symbol"], emb["date"]]))
+    del label_index
+    gc.collect()
+
     if tasks is None:
         timed = [task for task in TASKS if TASK_TIME.get(task, DECISION_TIME) == decision_time]
-        tasks = ",".join(task for task in timed if TASKS[task][0] in label_df)
-        missing = [task for task in timed if TASKS[task][0] not in label_df]
+        tasks = ",".join(task for task in timed if TASKS[task][0] in available_cols)
+        missing = [task for task in timed if TASKS[task][0] not in available_cols]
         if missing:
             print(f"skipping {missing}: no label column in {labels_path} (regenerate it with `labels`)")
     out_dir = out_dir or embeddings.parent / (
@@ -1156,19 +1575,33 @@ def probe(
     )
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    split_kwargs = {"purge": purge, "embargo_days": embargo_days, "calendar": calendar}
     results, rows = [], []
+    label_cache: dict[str, np.ndarray] = {}
     combos = list(itertools.product(tasks.split(","), feature_sets.split(",")))
     for task, features in tqdm(combos, desc="probe"):
         task_time = TASK_TIME.get(task, DECISION_TIME)
         assert task_time == decision_time, f"{task} is decided at {task_time}, {embeddings} at {decision_time}"
-        label = label_df[TASKS[task][0]].to_numpy()
+        col_name = TASKS[task][0]
+        if col_name not in label_cache:
+            if len(label_cache) >= 2:
+                label_cache.clear()
+            col_arr = pd.read_parquet(labels_path, columns=[col_name])[col_name].to_numpy()
+            label = np.full(len(emb["date"]), np.nan, dtype=col_arr.dtype)
+            found = label_rows >= 0
+            label[found] = col_arr[label_rows[found]]
+            label_cache[col_name] = label
+        label = label_cache[col_name]
         if model == "gbdt":
             leaves = tuple(int(n) for n in gbdt_leaves.split(","))
-            result = run_gbdt_probe(emb, label, task, features, train_start, leaves)
+            result = run_gbdt_probe(emb, label, task, features, train_start, leaves, **split_kwargs)
             picked = f"leaves {result['num_leaves']}, trees {result['num_trees']}"
         else:
-            result = run_probe(emb, label, task, features, train_start)
-            picked = f"alpha {result['alpha']:.0e}"
+            result = run_probe(emb, label, task, features, train_start, **split_kwargs)
+            picked = f"alpha {result['alpha']:.0e}" if result is not None else "skipped"
+        if result is None:
+            tqdm.write(f"{task} {features}: skipped (empty train or eval split after purging/filtering)")
+            continue
         test_pred = result.pop("test_pred")
         if (all_preds or task in PRED_TASKS) and test_pred is not None:
             test_pred.to_parquet(out_dir / f"pred-{task}-{features}-test.parquet", index=False)

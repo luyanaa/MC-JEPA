@@ -1,6 +1,6 @@
 """Build point-in-time fundamental / valuation / event features for ``model.fund_features`` and ``probe --extra``.
 
-Run from the repository root (needs the v3 mmap only for its exchange trading calendar and symbol universe):
+Run from the repository root (uses the v3 or v4 mmap only for its exchange trading calendar and symbol universe):
 
     python -m tools.build_fund_features \
       --prefix /data/mmap/v3/all-ohlcv \
@@ -64,6 +64,19 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from mc_jepa.datasets.v3.indexed_dataset import MMapIndexedDatasetV3
+from mc_jepa.datasets.v4.indexed_dataset import MAGIC as V4_MAGIC
+from mc_jepa.datasets.v4.indexed_dataset import MMapIndexedDatasetV4
+
+
+def _load_mmap_any(prefix: str):
+    with open(index_file_path_check(prefix), "rb") as f:
+        if f.read(len(V4_MAGIC)) == V4_MAGIC:
+            return MMapIndexedDatasetV4(prefix)
+    return MMapIndexedDatasetV3(prefix)
+
+
+def index_file_path_check(prefix: str) -> str:
+    return prefix + ".idx"
 
 KEY_COLS = ("symbol", "date")
 PREOPEN_HHMMSS = 91500  # 09:15:00 pre-open cutoff on the decision date
@@ -229,7 +242,7 @@ def compute_event_features(
 
 
 @click.command()
-@click.option("--prefix", required=True, help="v3 mmap prefix (gives the exchange trading calendar and symbol universe)")
+@click.option("--prefix", required=True, help="v3 or v4 mmap prefix (gives the exchange trading calendar and symbol universe)")
 @click.option("--snapshots", type=click.Path(exists=True), default=None, help="PIT fundamental snapshot parquet")
 @click.option("--events", type=click.Path(exists=True), default=None, help="PIT corporate/disclosure event parquet")
 @click.option("--feature-cols", default=None, help="comma-separated snapshot feature columns (default: all numeric non-key cols)")
@@ -261,7 +274,7 @@ def main(prefix, snapshots, events, feature_cols, announce_date_col, announce_dt
     if snapshots is None and events is None:
         raise click.UsageError("provide at least one of --snapshots or --events")
 
-    mmap_data = MMapIndexedDatasetV3(os.path.expanduser(prefix))
+    mmap_data = _load_mmap_any(os.path.expanduser(prefix))
     calendar = np.unique(mmap_data.timeline // 1_000_000).astype(np.int32)
     selected = load_symbols_arg(symbols)
     mmap_symbols = np.asarray(mmap_data.symbols)

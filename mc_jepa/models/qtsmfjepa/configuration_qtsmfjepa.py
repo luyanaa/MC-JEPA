@@ -86,8 +86,9 @@ class QTSMFJepaConfig(PretrainedConfig):
             - ``"linear"``: B(z_i, h) = reshape(W_h z_i + b_h), one affine map per horizon, so the exposure is linear
               in z_i, the form a frozen linear probe reads.
         condition_placebo (`bool`): with ``market_condition="loo_mean"``, a placebo control: each panel gets the
-            standardized market target c+ of another panel of the micro-batch, from another date when one exists,
-            instead of its own c+_{-i}. The condition keeps its distribution but carries no information on the
+            standardized market target c+ of another panel of the micro-batch (never its own), preferring another
+            date with the same time of day, instead of its own c+_{-i}. Requires micro-batch size >= 2 (enforced
+            in the trainer and the model). The condition keeps its distribution but carries no information on the
             panel's own future, so a gain that survives it is regularization, not exposure.
         condition_ramp_start, condition_ramp_steps (`int`): schedule of ``condition_weight`` over training steps: 0
             before step ``condition_ramp_start``, then linear up to ``condition_weight`` over
