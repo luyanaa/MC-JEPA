@@ -12,6 +12,10 @@ class TestColabSupervisor(unittest.TestCase):
         self.assertEqual(cs.decide_action(None, 3, 3), "rotate_session")
         self.assertEqual(cs.decide_action({"train_done": True}, 0), "done")
         self.assertEqual(
+            cs.decide_action({"train_done": False, "deps_ready": False, "mirror_complete": False}, 0),
+            "provision_vm",
+        )
+        self.assertEqual(
             cs.decide_action({"train_done": False, "mirror_complete": False, "mirror_alive": True}, 0),
             "wait_mirror",
         )

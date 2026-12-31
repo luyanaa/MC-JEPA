@@ -54,6 +54,8 @@ out["mirror_complete"] = bool(mprog.get("complete"))
 out["mirror_next_t"] = mprog.get("next_t", 0)
 mprefix = os.path.join({data_dir!r}, "mmap-v4", "all-ohlcv")
 out["mmap_complete"] = os.path.exists(mprefix + ".idx") and os.path.exists(mprefix + ".bin")
+import shutil as _sh
+out["deps_ready"] = os.path.isdir(os.path.join({repo!r}, "mc_jepa")) and (_sh.which("kaggle") is not None)
 pr = subprocess.run(["bash", "-lc", "ps -eo pid,pcpu,args"], capture_output=True, text=True).stdout
 lines = [l for l in pr.splitlines() if "python" in l and "ps -eo" not in l]
 out["bootstrap_alive"] = any("mcjepa_bootstrap.py" in l and "remote_status" not in l for l in lines)
@@ -84,6 +86,8 @@ def decide_action(remote: dict | None, exec_fail_count: int, max_exec_failures: 
         return "rotate_session" if exec_fail_count >= max_exec_failures else "retry_poll"
     if remote.get("train_done"):
         return "done"
+    if not remote.get("deps_ready", True):
+        return "provision_vm"
     mmap_ok = remote.get("mmap_complete", True)
     if not mmap_ok or not remote.get("mirror_complete"):
         if remote.get("bootstrap_alive") or remote.get("mirror_alive"):
@@ -267,7 +271,7 @@ class ColabClient:
                 f.write(script)
             p = subprocess.run(
                 [self.colab_bin, "exec", "-s", session, "-f", path, "--timeout", str(timeout)],
-                capture_output=True, text=True, timeout=timeout + 60,
+                capture_output=True, text=True, timeout=timeout + 60, stdin=subprocess.DEVNULL,
             )
             if p.returncode != 0:
                 raise RuntimeError(f"colab exec rc={p.returncode}: {p.stderr[-300:] or p.stdout[-300:]}")
@@ -278,7 +282,7 @@ class ColabClient:
     def create_t4(self, session: str) -> None:
         p = subprocess.run(
             [self.colab_bin, "new", "-s", session, "--gpu", "T4"],
-            capture_output=True, text=True, timeout=600,
+            capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL,
         )
         if p.returncode != 0:
             raise RuntimeError(f"colab new failed: {p.stdout[-300:]} {p.stderr[-300:]}")
@@ -336,6 +340,20 @@ def run_cmd(
     def save_state():
         state_file.write_text(json.dumps(state, indent=2))
 
+    # Background heartbeat so long blocking operations (create_t4 retries, pip+restore on a new VM)
+    # do not make state_file mtime look stale to external watchdogs.
+    import threading
+    hb_stop = threading.Event()
+
+    def _heartbeat_loop():
+        while not hb_stop.wait(30):
+            try:
+                save_state()
+            except Exception:
+                pass
+
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
+
     t_start = time.time()
     status_script = remote_status_script(repo, data_dir, runs_dir, sync_dir, arm, steps, dataset_id)
 
@@ -361,14 +379,15 @@ def run_cmd(
             print("[sup] TRAINING REACHED TARGET STEPS. Exiting supervisor (VM left running for probes; stop via colab stop if desired).", flush=True)
             return
         try:
-            if action in ("restart_mirror", "start_train", "healthy", "bootstrap_data"):
+            if action in ("restart_mirror", "start_train", "healthy", "bootstrap_data", "provision_vm"):
                 # healthy: only ensure uploader/renice periodically (cheap script without action side effects)
-                effective = "bootstrap_data" if action == "restart_mirror" else action
+                is_prov = action == "provision_vm"
+                effective = "bootstrap_data" if action in ("restart_mirror", "provision_vm") else action
                 scr = build_remote_action_script(
                     effective, repo, data_dir, runs_dir, sync_dir, arm, steps, micro_batch, train_batch,
-                    num_workers, repo_sha, dataset_id, _load_creds_b64(), install_deps=False,
+                    num_workers, repo_sha, dataset_id, _load_creds_b64(), install_deps=is_prov,
                 )
-                out = cb.exec_script(cur, scr, timeout=300)
+                out = cb.exec_script(cur, scr, timeout=2400 if is_prov else 300)
                 for l in out.splitlines():
                     if "STARTED" in l or "RESTORE" in l or "already" in l:
                         print("[sup/remote]", l, flush=True)
@@ -396,6 +415,11 @@ def run_cmd(
                     save_state()
                     time.sleep(poll_sec)
                     continue
+                # Commit new session immediately so a transient failure during provisioning re-polls THIS VM
+                # (self-healed via provision_vm action) instead of abandoning it and allocating another T4.
+                state["session"] = new_name
+                state["exec_failures"] = 0
+                save_state()
                 # Fresh VM has empty /content: restore ckpts from Kaggle then bootstrap data -> mirror -> train.
                 scr = build_remote_action_script(
                     "bootstrap_data", repo, data_dir, runs_dir, sync_dir, arm, steps, micro_batch, train_batch,
