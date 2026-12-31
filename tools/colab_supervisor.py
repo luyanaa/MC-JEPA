@@ -155,7 +155,7 @@ def build_remote_action_script(
         "    me = {os.getpid(), os.getppid()}\n"
         "    for l in out.splitlines():\n"
         "        parts = l.strip().split(None, 1)\n"
-        "        if len(parts) != 2 or int(parts[0]) in me or 'bash -lc' in l:\n"
+        "        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) in me or 'bash -lc' in l:\n"
         "            continue\n"
         "        if 'panel_jepa_trainer' in l or ('tools.remote_pipeline' in l and '--stages train' in l):\n"
         "            return True\n"
@@ -183,7 +183,7 @@ def _ps_python_lines():
     out = []
     for l in raw.splitlines():
         parts = l.strip().split(None, 1)
-        if len(parts) != 2 or int(parts[0]) in (os.getpid(), os.getppid()) or "bash -lc" in l:
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) in (os.getpid(), os.getppid()) or "bash -lc" in l:
             continue
         out.append(l)
     return out

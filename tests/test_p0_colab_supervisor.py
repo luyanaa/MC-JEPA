@@ -79,6 +79,8 @@ class TestColabSupervisor(unittest.TestCase):
                         bs_src = ast.literal_eval(node.args[0])
                         compile(bs_src, "mcjepa_bootstrap.py", "exec")
                         self.assertIn("tools.remote_pipeline", bs_src)
+                        self.assertIn("isdigit()", bs_src)
+            self.assertIn('parts[0].isdigit()', scr)
             st = cs.remote_status_script(
                 "/content/repo", "/content/mcjepa_data", "/content/mcjepa_runs", "/content/mcjepa_sync",
                 "mc-jepa", 20000, "robinlu2001/mcjepa-20k-checkpoints",
