@@ -52,8 +52,11 @@ mp = os.path.join({data_dir!r}, "symmajor", "mirror_progress.json")
 mprog = json.load(open(mp)) if os.path.exists(mp) else {{}}
 out["mirror_complete"] = bool(mprog.get("complete"))
 out["mirror_next_t"] = mprog.get("next_t", 0)
-pr = subprocess.run(["bash", "-lc", "ps -eo pid,pcpu,cmd"], capture_output=True, text=True).stdout
-lines = [l for l in pr.splitlines() if "python" in l]
+mprefix = os.path.join({data_dir!r}, "mmap-v4", "all-ohlcv")
+out["mmap_complete"] = os.path.exists(mprefix + ".idx") and os.path.exists(mprefix + ".bin")
+pr = subprocess.run(["bash", "-lc", "ps -eo pid,pcpu,args"], capture_output=True, text=True).stdout
+lines = [l for l in pr.splitlines() if "python" in l and "ps -eo" not in l]
+out["bootstrap_alive"] = any("mcjepa_bootstrap.py" in l and "remote_status" not in l for l in lines)
 out["mirror_alive"] = any("tools.build_symbol_major_mirror" in l for l in lines)
 out["train_driver_alive"] = any("tools.remote_pipeline --stages train" in l or ("tools.remote_pipeline" in l and "train" in l and "-u" in l) for l in lines)
 out["trainer_proc_alive"] = any("panel_jepa_trainer" in l for l in lines)
@@ -81,8 +84,11 @@ def decide_action(remote: dict | None, exec_fail_count: int, max_exec_failures: 
         return "rotate_session" if exec_fail_count >= max_exec_failures else "retry_poll"
     if remote.get("train_done"):
         return "done"
-    if not remote.get("mirror_complete"):
-        return "wait_mirror" if remote.get("mirror_alive") else "restart_mirror"
+    mmap_ok = remote.get("mmap_complete", True)
+    if not mmap_ok or not remote.get("mirror_complete"):
+        if remote.get("bootstrap_alive") or remote.get("mirror_alive"):
+            return "wait_mirror"
+        return "bootstrap_data"
     return "healthy" if (remote.get("train_driver_alive") or remote.get("trainer_proc_alive")) else "start_train"
 
 
@@ -135,12 +141,52 @@ def build_remote_action_script(
         "--sync-dir", sync_dir, "--dataset", dataset_id,
         "--keep", "2", "--interval-sec", "180",
     ]
+    data_cmd = [
+        "python3", "-u", "-m", "tools.remote_pipeline", "--stages", "data",
+        "--repo-dir", repo, "--data-dir", data_dir, "--runs-dir", runs_dir, "--sync-dir", sync_dir,
+        "--start", "20150101", "--end", "20251231",
+    ]
+    bs_py = (
+        "import subprocess, os, sys, time\n"
+        "repo = " + repr(repo) + "\n"
+        "env = dict(os.environ, PYTHONPATH=repo, PYTHONUNBUFFERED='1', HOME='/root', OMP_NUM_THREADS='2', MKL_NUM_THREADS='2')\n"
+        "def train_running():\n"
+        "    out = subprocess.run(['ps', '-eo', 'pid,args'], capture_output=True, text=True).stdout\n"
+        "    me = {os.getpid(), os.getppid()}\n"
+        "    for l in out.splitlines():\n"
+        "        parts = l.strip().split(None, 1)\n"
+        "        if len(parts) != 2 or int(parts[0]) in me or 'bash -lc' in l:\n"
+        "            continue\n"
+        "        if 'panel_jepa_trainer' in l or ('tools.remote_pipeline' in l and '--stages train' in l):\n"
+        "            return True\n"
+        "    return False\n"
+        "if train_running():\n"
+        "    print('train already running; bootstrap exiting', flush=True)\n"
+        "    sys.exit(0)\n"
+        "subprocess.run(" + repr(data_cmd) + ", cwd=repo, env=env, check=True)\n"
+        "subprocess.run(" + repr(mirror_cmd) + ", cwd=repo, env=env, check=True)\n"
+        "logf = open('/content/train_driver.log', 'w', buffering=1)\n"
+        "p = subprocess.Popen(" + repr(rp_cmd) + ", cwd=repo, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)\n"
+        "open('/content/train_driver.pid', 'w').write(str(p.pid))\n"
+        "print('bootstrap launched train driver', p.pid, flush=True)\n"
+    )
     script = f'''
 import subprocess, os, sys, time, base64, pathlib, shutil
 
 repo = {repo!r}
 env_base = dict(os.environ, PYTHONPATH=repo, PYTHONUNBUFFERED="1", HOME="/root", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2")
 os.makedirs({data_dir!r}, exist_ok=True)
+os.makedirs({data_dir!r} + "/probe", exist_ok=True)
+
+def _ps_python_lines():
+    raw = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    out = []
+    for l in raw.splitlines():
+        parts = l.strip().split(None, 1)
+        if len(parts) != 2 or int(parts[0]) in (os.getpid(), os.getppid()) or "bash -lc" in l:
+            continue
+        out.append(l)
+    return out
 
 if {install_deps!r}:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *{deps!r}], check=False, env=env_base)
@@ -152,7 +198,6 @@ if {install_deps!r}:
     kd.mkdir(parents=True, exist_ok=True)
     kd.joinpath("credentials.json").write_bytes(base64.b64decode({creds_b64!r}))
     os.chmod(kd / "credentials.json", 0o600)
-    # kaggle_ckpt_sync finds 'kaggle' via PATH; ensure /usr/local/bin/kaggle updated
     subprocess.run(["bash", "-lc", "hash -r; which kaggle && kaggle --version"], check=False, env=env_base)
     # restore latest checkpoints from Kaggle dataset into sync_dir (resume_from_checkpoint=auto pulls from there)
     r = subprocess.run(
@@ -168,28 +213,45 @@ if action == "restart_mirror":
     subprocess.Popen({mirror_cmd!r}, cwd=repo, env=env_base, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
     print("STARTED mirror resume", flush=True)
 
-if action in ("start_train", "healthy"):
+if action in ("start_train", "healthy", "bootstrap_data"):
     # ensure uploader loop alive
-    pr = subprocess.run(["bash", "-lc", "ps -eo cmd"], capture_output=True, text=True).stdout
-    if "kaggle_ckpt_sync" not in pr or "loop" not in pr:
+    ps_lines = _ps_python_lines()
+    if not any("kaggle_ckpt_sync" in l and "loop" in l for l in ps_lines):
         ul = open("/content/kaggle_sync.log", "a", buffering=1)
         ucmd = list({uploader_cmd!r}) + ["--kaggle-bin", "/usr/local/bin/kaggle"]
         subprocess.Popen(ucmd, cwd=repo, env=env_base, stdout=ul, stderr=subprocess.STDOUT, start_new_session=True)
         print("STARTED kaggle uploader", flush=True)
-    # if legacy mirror wrapper is still running alpha158 on CPU, leave or renice its processes
+    # if legacy mirror wrapper is still running alpha158 on CPU, renice its processes
     subprocess.run(["bash", "-lc", "for p in $(pgrep -f 'tools.eval_jepa_probe alpha158'); do renice -n 15 -p $p >/dev/null 2>&1; done"], env=env_base)
 
+if action == "bootstrap_data":
+    ps_lines = _ps_python_lines()
+    if not any("mcjepa_bootstrap.py" in l for l in ps_lines):
+        with open("/content/mcjepa_bootstrap.py", "w") as f:
+            f.write({bs_py!r})
+        blog = open({data_dir!r} + "/bootstrap.log", "a", buffering=1)
+        bp = subprocess.Popen([sys.executable, "-u", "/content/mcjepa_bootstrap.py"], cwd=repo, env=env_base,
+                              stdout=blog, stderr=subprocess.STDOUT, start_new_session=True)
+        print("STARTED data bootstrap pid", bp.pid, flush=True)
+    else:
+        print("data bootstrap already running", flush=True)
+
 if action == "start_train":
-    logf = open("/content/train_driver.log", "w", buffering=1)
-    p = subprocess.Popen({rp_cmd!r}, cwd=repo, env=env_base, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
-    open("/content/train_driver.pid", "w").write(str(p.pid))
-    print("STARTED train driver pid", p.pid, flush=True)
-    # also run alpha158 politely in background once mirror exists and not already present/running
-    if not os.path.exists({data_dir!r} + "/probe/alpha158.npz"):
-        pg = subprocess.run(["pgrep", "-f", "tools.eval_jepa_probe alpha158"], capture_output=True)
-        if pg.returncode != 0:
-            subprocess.run(["bash", "-lc", {("nohup " + alpha_cmd + " > /content/mcjepa_data/probe/alpha158_sm.log 2>&1 &")!r}], cwd=repo, env=env_base)
-            print("STARTED background alpha158 (nice 15, 1 worker)", flush=True)
+    ps_lines = _ps_python_lines()
+    already = any("panel_jepa_trainer" in l or ("tools.remote_pipeline" in l and "--stages train" in l) for l in ps_lines)
+    if not already:
+        logf = open("/content/train_driver.log", "w", buffering=1)
+        p = subprocess.Popen({rp_cmd!r}, cwd=repo, env=env_base, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        open("/content/train_driver.pid", "w").write(str(p.pid))
+        print("STARTED train driver pid", p.pid, flush=True)
+        # also run alpha158 politely in background once mirror exists and not already present/running
+        if not os.path.exists({data_dir!r} + "/probe/alpha158.npz"):
+            pg = subprocess.run(["pgrep", "-f", "tools.eval_jepa_probe alpha158"], capture_output=True)
+            if pg.returncode != 0:
+                subprocess.run(["bash", "-lc", {("nohup " + alpha_cmd + " > /content/mcjepa_data/probe/alpha158_sm.log 2>&1 &")!r}], cwd=repo, env=env_base)
+                print("STARTED background alpha158 (nice 15, 1 worker)", flush=True)
+    else:
+        print("train already running; start_train skipped", flush=True)
 '''
     return script
 
@@ -220,6 +282,12 @@ class ColabClient:
         )
         if p.returncode != 0:
             raise RuntimeError(f"colab new failed: {p.stdout[-300:]} {p.stderr[-300:]}")
+
+    def stop_session(self, session: str) -> None:
+        subprocess.run(
+            [self.colab_bin, "stop", "-s", session],
+            capture_output=True, text=True, timeout=120,
+        )
 
 
 def _load_creds_b64() -> str:
@@ -293,23 +361,27 @@ def run_cmd(
             print("[sup] TRAINING REACHED TARGET STEPS. Exiting supervisor (VM left running for probes; stop via colab stop if desired).", flush=True)
             return
         try:
-            if action in ("restart_mirror", "start_train", "healthy"):
+            if action in ("restart_mirror", "start_train", "healthy", "bootstrap_data"):
                 # healthy: only ensure uploader/renice periodically (cheap script without action side effects)
-                effective = action if action in ("restart_mirror", "start_train") else "healthy"
+                effective = "bootstrap_data" if action == "restart_mirror" else action
                 scr = build_remote_action_script(
                     effective, repo, data_dir, runs_dir, sync_dir, arm, steps, micro_batch, train_batch,
                     num_workers, repo_sha, dataset_id, _load_creds_b64(), install_deps=False,
                 )
                 out = cb.exec_script(cur, scr, timeout=300)
                 for l in out.splitlines():
-                    if "STARTED" in l or "RESTORE" in l:
+                    if "STARTED" in l or "RESTORE" in l or "already" in l:
                         print("[sup/remote]", l, flush=True)
             elif action == "rotate_session":
                 state["roll"] += 1
                 new_name = f"{session.rsplit('-r', 1)[0]}-r{state['roll']}" if state["roll"] > 0 else session
                 if new_name == cur:
                     new_name = f"{new_name}-r{int(time.time()) % 100000}"
-                print(f"[sup] rotating to new T4 session {new_name}...", flush=True)
+                print(f"[sup] rotating from {cur} to new T4 session {new_name}; stopping old session first...", flush=True)
+                try:
+                    cb.stop_session(cur)
+                except Exception as se:
+                    print(f"[sup] stop old session {cur} warning: {se}", flush=True)
                 created = False
                 for attempt in range(12):
                     try:
@@ -324,8 +396,9 @@ def run_cmd(
                     save_state()
                     time.sleep(poll_sec)
                     continue
+                # Fresh VM has empty /content: restore ckpts from Kaggle then bootstrap data -> mirror -> train.
                 scr = build_remote_action_script(
-                    "start_train", repo, data_dir, runs_dir, sync_dir, arm, steps, micro_batch, train_batch,
+                    "bootstrap_data", repo, data_dir, runs_dir, sync_dir, arm, steps, micro_batch, train_batch,
                     num_workers, repo_sha, dataset_id, _load_creds_b64(), install_deps=True,
                 )
                 out = cb.exec_script(new_name, scr, timeout=2400)

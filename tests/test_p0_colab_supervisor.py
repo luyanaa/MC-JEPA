@@ -17,7 +17,19 @@ class TestColabSupervisor(unittest.TestCase):
         )
         self.assertEqual(
             cs.decide_action({"train_done": False, "mirror_complete": False, "mirror_alive": False}, 0),
-            "restart_mirror",
+            "bootstrap_data",
+        )
+        self.assertEqual(
+            cs.decide_action(
+                {"train_done": False, "mmap_complete": False, "mirror_complete": False, "bootstrap_alive": True}, 0
+            ),
+            "wait_mirror",
+        )
+        self.assertEqual(
+            cs.decide_action(
+                {"train_done": False, "mmap_complete": False, "mirror_complete": False, "bootstrap_alive": False}, 0
+            ),
+            "bootstrap_data",
         )
         self.assertEqual(
             cs.decide_action({"train_done": False, "mirror_complete": True, "train_driver_alive": True}, 0),
@@ -35,7 +47,7 @@ class TestColabSupervisor(unittest.TestCase):
         )
 
     def test_generated_scripts_compile_and_include_key_steps(self):
-        for action in ("restart_mirror", "start_train", "healthy"):
+        for action in ("restart_mirror", "start_train", "healthy", "bootstrap_data"):
             scr = cs.build_remote_action_script(
                 action, "/content/repo", "/content/mcjepa_data", "/content/mcjepa_runs",
                 "/content/mcjepa_sync", "mc-jepa", 20000, 16, 128, 2,
@@ -47,6 +59,26 @@ class TestColabSupervisor(unittest.TestCase):
                 self.assertIn("tools.remote_pipeline", scr)
                 self.assertIn("data.symbol_major_dir=", scr)
                 self.assertIn("tools.kaggle_ckpt_sync", scr)
+            if action == "bootstrap_data":
+                self.assertIn("mcjepa_bootstrap.py", scr)
+                self.assertIn("mcjepa_bootstrap.py", scr)
+                # Extract embedded bootstrap source literal and compile it too
+                ns = {}
+                import ast
+                tree = ast.parse(scr)
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "write"
+                        and node.args
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and node.args[0].value.startswith("import subprocess")
+                    ):
+                        bs_src = ast.literal_eval(node.args[0])
+                        compile(bs_src, "mcjepa_bootstrap.py", "exec")
+                        self.assertIn("tools.remote_pipeline", bs_src)
             st = cs.remote_status_script(
                 "/content/repo", "/content/mcjepa_data", "/content/mcjepa_runs", "/content/mcjepa_sync",
                 "mc-jepa", 20000, "robinlu2001/mcjepa-20k-checkpoints",
