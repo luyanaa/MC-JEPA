@@ -320,7 +320,7 @@ def cli() -> None:
 @click.option("--sync-dir", default="/content/mcjepa_sync", show_default=True)
 @click.option("--state-file", default="/tmp/mcjepa_supervisor_state.json", type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--poll-sec", default=120, type=int, show_default=True)
-@click.option("--max-exec-failures", default=3, type=int, show_default=True)
+@click.option("--max-exec-failures", default=15, type=int, show_default=True)
 @click.option("--max-hours", default=72, type=float, show_default=True)
 @click.option("--colab-bin", default=None)
 def run_cmd(
@@ -392,6 +392,18 @@ def run_cmd(
                     if "STARTED" in l or "RESTORE" in l or "already" in l:
                         print("[sup/remote]", l, flush=True)
             elif action == "rotate_session":
+                # Final guard against killing a healthy VM because of local proxy/network flaps:
+                # verify once more right before stopping; if it answers, keep it and keep building/training.
+                try:
+                    ping_out = cb.exec_script(cur, "print('PING_OK')", timeout=45)
+                    if "PING_OK" in ping_out:
+                        print(f"[sup] rotation aborted: {cur} responded to pre-rotation ping; keeping VM", flush=True)
+                        state["exec_failures"] = 0
+                        save_state()
+                        time.sleep(poll_sec)
+                        continue
+                except Exception as pe:
+                    print(f"[sup] pre-rotation ping also failed ({str(pe)[:120]}); proceeding to rotate", flush=True)
                 state["roll"] += 1
                 new_name = f"{session.rsplit('-r', 1)[0]}-r{state['roll']}" if state["roll"] > 0 else session
                 if new_name == cur:
