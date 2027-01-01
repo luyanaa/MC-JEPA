@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export per-sample anomaly scores A^U and A^C from a trained MC-JEPA checkpoint.
+"""Export per-sample anomaly scores from a trained MC-JEPA checkpoint.
 
 ZERO-MODIFICATION: This script does NOT modify any MC-JEPA model code.
 It loads a frozen checkpoint and reconstructs the internal predictions by
@@ -8,24 +8,36 @@ stock_predictor, factor_loadings, loadings_out, condition_proj).
 
 For each (stock, decision_time, horizon):
 
-    A^U    = mean_d( (û^U_{i,h,d} - û_std_{i,h,d})^2 )  (unconditional JEPA error, standardized target space)
-    A^C    = mean_d( (û^C_{i,h,d} - û_std_{i,h,d})^2 )  (conditional JEPA error, standardized target space)
-    A^idio = A^U - A^C                            (signed idiosyncratic component)
-    expl   = 1 - A^C / A^U                        (signed per-sample market-explained share)
+    A^U    = mean_d( (û^U_{i,h,d} - û_std_{i,h,d})^2 )  (unconditional JEPA error)
+    A^C    = mean_d( (û^C_{i,h,d} - û_std_{i,h,d})^2 )  (conditional JEPA error)
 
-Note on parity with training metrics:
-  Training's ``loss/stock_uncond`` and ``loss/stock_cond`` are the per-horizon means of A^U and A^C
-  over the scored subset (``context_symbols`` per panel in training, or all stocks when score_all=True),
-  and ``train/loss`` = (1 - w)*mean(A^U) + w*mean(A^C) with w = condition_weight * condition_ramp (0.75 here).
-  ``cond/explained_h*`` in training is the RATIO of means 1 - mean(A^C)/mean(A^U), whereas the exported
-  ``explained`` column is the per-sample ratio 1 - a_c/a_u (their sample means differ slightly by Jensen's inequality).
+Condition decomposition (v2):
+    e_U = u - û^U          unconditional error vector
+    d   = û^C - û^U        condition correction vector
 
-The 2x2 interpretation matrix:
+    condition_gain      = A^U - A^C = (2 e_U^T d - ||d||^2) / D
+    condition_magnitude = ||d||^2 / D
+    condition_alignment = e_U^T d / (||e_U|| ||d|| + ε)
+    explained           = (A^U - A^C) / max(A^U, ε)   (signed, can be negative)
 
-    A^U low,  A^C low   → normal market behavior
-    A^U high, A^C low   → common market shock (condition explains it)
-    A^U high, A^C high  → idiosyncratic anomaly candidate (condition cannot explain)
-    A^U low,  A^C high  → condition model miscalibration (check exposure/B estimates)
+SEMANTIC NOTES (v2 corrected):
+    - condition_gain > 0: market condition REDUCED error (common shock explained)
+    - condition_gain < 0: market condition INCREASED error (condition degradation)
+    - A^C (conditional_error): residual UNEXPLAINED error — true idiosyncratic
+      anomaly candidate. NOT "market_surprise".
+    - A^U - A^C is NOT "idiosyncratic_surprise" — it is the condition's
+      error reduction. The v1 naming was semantically inverted.
+
+TEMPORAL VISIBILITY (v2):
+    Each row exports both prediction_time and available_at timestamps.
+    The anomaly score for horizon h with target_block_len L can only be
+    computed after the target block [t+h, t+h+L) fully arrives.
+
+    available_at = prediction_at + (h + L - 1) bars
+
+    Downstream aggregation MUST use available_at, NOT prediction date/time,
+    to avoid look-ahead bias. For h=240, L=30, the score is not available
+    until 269 bars after the prediction time — potentially the next trading day.
 
 Usage:
     python -m tools.export_anomaly_scores \
@@ -36,8 +48,10 @@ Usage:
         --decision-times 100000,110000,140000,150000
 
 Output parquet columns:
-    symbol, date, time, horizon, a_u, a_c, a_idio, explained,
-    target_norm_sq (||u||^2 for reference), pred_norm_sq (||pred||^2)
+    symbol, date, time, horizon,
+    prediction_at, target_end_bar_offset, available_bar_offset,
+    a_u, a_c, condition_gain, condition_magnitude, condition_alignment,
+    explained, u_norm_sq, pred_norm_sq
 """
 
 from __future__ import annotations
@@ -218,18 +232,41 @@ def compute_anomaly_scores_for_batch(
         stock_pred_f = stock_pred.float()
         a_u = (stock_pred_f - u_std).square().mean(dim=-1)  # [S, H]
         if stock_pred_cond is not None:
-            a_c = (stock_pred_cond.float() - u_std).square().mean(dim=-1)  # [S, H]
+            stock_pred_cond_f = stock_pred_cond.float()
+            a_c = (stock_pred_cond_f - u_std).square().mean(dim=-1)  # [S, H]
         else:
+            stock_pred_cond_f = stock_pred_f
             a_c = a_u.clone()
 
         u_norm_sq = u_std.square().mean(dim=-1)  # [S, H]
         pred_norm_sq = stock_pred_f.square().mean(dim=-1)  # [S, H]
+
+        # --- Condition decomposition (v2) ---
+        # e_U = u - û_U  (unconditional error vector)
+        # d   = û_C - û_U  (condition correction vector)
+        #
+        # A^U       = ||e_U||^2 / D
+        # A^C       = ||e_U - d||^2 / D
+        # A^U - A^C = (2 e_U^T d - ||d||^2) / D
+        # M         = ||d||^2 / D                    (condition magnitude)
+        # Alignment = e_U^T d / (||e_U|| ||d|| + ε)  (direction consistency)
+        e_U = u_std - stock_pred_f                          # [S, H, D]
+        d = stock_pred_cond_f - stock_pred_f                # [S, H, D]
+
+        condition_magnitude = d.square().mean(dim=-1)       # [S, H] = ||d||^2 / D
+
+        e_U_norm = e_U.norm(dim=-1)                          # [S, H]
+        d_norm = d.norm(dim=-1)                              # [S, H]
+        dot_product = (e_U * d).sum(dim=-1)                 # [S, H]
+        condition_alignment = dot_product / (e_U_norm * d_norm + 1e-10)  # [S, H]
 
     return {
         "a_u": a_u,
         "a_c": a_c,
         "u_norm_sq": u_norm_sq,
         "pred_norm_sq": pred_norm_sq,
+        "condition_magnitude": condition_magnitude,
+        "condition_alignment": condition_alignment,
         "batch_idx": batch_idx,
         "enc_pos": enc_pos,
         "u_valid": u_valid,
@@ -332,6 +369,8 @@ def export_anomaly_scores(
     print(f"Decision times: {decision_times}")
     print(f"Date range: {start}..{end}, symbol_major_dir={symbol_major_dir}")
 
+    target_block_len = int(config.target_block_len)
+
     dataset = CrossSectionPanelDataset(
         data_prefix=prefix,
         features=feature_set,
@@ -386,6 +425,8 @@ def export_anomaly_scores(
         a_c = results["a_c"].cpu().numpy()       # [S, H]
         u_norm_sq = results["u_norm_sq"].cpu().numpy()
         pred_norm_sq = results["pred_norm_sq"].cpu().numpy()
+        cond_mag = results["condition_magnitude"].cpu().numpy()   # [S, H]
+        cond_align = results["condition_alignment"].cpu().numpy()  # [S, H]
         batch_idx = results["batch_idx"].cpu().numpy()  # [S]
         enc_pos = results["enc_pos"].cpu().numpy()      # [S]
 
@@ -395,6 +436,7 @@ def export_anomaly_scores(
             keep_p = max_panels - panels_seen
             sel = batch_idx < keep_p
             a_u, a_c, u_norm_sq, pred_norm_sq = a_u[sel], a_c[sel], u_norm_sq[sel], pred_norm_sq[sel]
+            cond_mag, cond_align = cond_mag[sel], cond_align[sel]
             batch_idx, enc_pos = batch_idx[sel], enc_pos[sel]
             S = a_u.shape[0]
             panels_seen = max_panels
@@ -413,20 +455,35 @@ def export_anomaly_scores(
             for h_idx, h in enumerate(config.horizons):
                 au = float(a_u[s, h_idx])
                 ac = float(a_c[s, h_idx])
-                # Raw signed values (matching model's cond/explained convention 1 - A^C/A^U, unclamped)
-                # so that the A^U-low / A^C-high quadrant keeps its negative idio / explained signal.
-                a_idio = au - ac
-                explained = (1.0 - ac / au) if au > 1e-10 else 0.0
+
+                # Condition decomposition (v2 corrected semantics)
+                condition_gain = au - ac  # signed: >0 condition helped, <0 condition hurt
+                explained = (condition_gain / au) if au > 1e-10 else 0.0
+
+                # Temporal visibility (P0-2)
+                # Target block spans [t+h, t+h+target_block_len) in bars.
+                # Score available only after the last target bar arrives.
+                target_end_bar_offset = int(h) + target_block_len - 1
 
                 all_rows.append({
                     "symbol": symbol,
                     "date": date_int,
                     "time": time_int,
                     "horizon": h,
+                    # Temporal visibility columns (P0-2)
+                    "prediction_at": ts,
+                    "target_block_len": target_block_len,
+                    "target_end_bar_offset": target_end_bar_offset,
+                    "available_bar_offset": target_end_bar_offset,
+                    # Core error measures
                     "a_u": au,
                     "a_c": ac,
-                    "a_idio": a_idio,
+                    # Condition decomposition (v2)
+                    "condition_gain": condition_gain,
+                    "condition_magnitude": float(cond_mag[s, h_idx]),
+                    "condition_alignment": float(cond_align[s, h_idx]),
                     "explained": explained,
+                    # Reference norms
                     "u_norm_sq": float(u_norm_sq[s, h_idx]),
                     "pred_norm_sq": float(pred_norm_sq[s, h_idx]),
                 })
@@ -443,11 +500,13 @@ def export_anomaly_scores(
     for h in config.horizons:
         h_df = df[df["horizon"] == h]
         if len(h_df):
-            print(f"\nHorizon {h}:")
+            print(f"\nHorizon {h} (target_block_len={target_block_len}, available at +{int(h)+target_block_len-1} bars):")
             print(f"  A^U:  mean={h_df['a_u'].mean():.4f}  median={h_df['a_u'].median():.4f}  p99={h_df['a_u'].quantile(0.99):.4f}")
             print(f"  A^C:  mean={h_df['a_c'].mean():.4f}  median={h_df['a_c'].median():.4f}  p99={h_df['a_c'].quantile(0.99):.4f}")
-            print(f"  A^idio (raw): mean={h_df['a_idio'].mean():.4f}  p01={h_df['a_idio'].quantile(0.01):.4f}  p99={h_df['a_idio'].quantile(0.99):.4f}")
-            print(f"  Explained: mean(sample)={h_df['explained'].mean():.4f}  ratio_of_means={1 - h_df['a_c'].mean()/h_df['a_u'].mean():.4f}")
+            print(f"  Condition Gain: mean={h_df['condition_gain'].mean():.4f}  p01={h_df['condition_gain'].quantile(0.01):.4f}  p99={h_df['condition_gain'].quantile(0.99):.4f}")
+            print(f"  Condition Magnitude: mean={h_df['condition_magnitude'].mean():.4f}  p99={h_df['condition_magnitude'].quantile(0.99):.4f}")
+            print(f"  Condition Alignment: mean={h_df['condition_alignment'].mean():.4f}  p01={h_df['condition_alignment'].quantile(0.01):.4f}  p99={h_df['condition_alignment'].quantile(0.99):.4f}")
+            print(f"  Explained: mean(sample)={h_df['explained'].mean():.4f}  negative_share={(h_df['explained']<0).mean():.1%}  ratio_of_means={1 - h_df['a_c'].mean()/h_df['a_u'].mean():.4f}")
 
     return df
 

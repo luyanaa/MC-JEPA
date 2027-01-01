@@ -1,0 +1,808 @@
+{
+  "version": "2.0",
+  "p0_fixes": [
+    "P0-3",
+    "P0-4",
+    "P0-5",
+    "P0-6",
+    "P0-7"
+  ],
+  "timestamp": "2027-01-02T00:09:09.898809",
+  "config": {
+    "is_period": [
+      "2020-01-01",
+      "2021-12-31"
+    ],
+    "oos_period": [
+      "2022-01-01",
+      "2025-12-31"
+    ],
+    "hmm_states": 6,
+    "threshold_percentile": 0.9,
+    "hmm_mode": "online",
+    "delay_window_days": 20,
+    "primary_windows": [
+      3,
+      5
+    ],
+    "all_windows": [
+      1,
+      3,
+      5,
+      10,
+      20
+    ],
+    "rolling_window_days": 504,
+    "refit_frequency_days": 63,
+    "random_state": 42,
+    "n_baseline_simulations": 500,
+    "event_cluster_gap_days": 5
+  },
+  "is_period": {
+    "start": "2020-01-02",
+    "end": "2021-12-31",
+    "days": 486
+  },
+  "oos_period": {
+    "start": "2022-01-04",
+    "end": "2025-12-31",
+    "days": 969
+  },
+  "frozen_threshold": 0.6154318106236352,
+  "oos_validation": {
+    "stress_states": [
+      "S3",
+      "S4",
+      "S5"
+    ],
+    "n_oos_events": 17,
+    "n_clusters": 9,
+    "multi_window": {
+      "1": {
+        "Compound": {
+          "strategy": "Compound",
+          "window_days": 1,
+          "recall": 0.4118,
+          "fpr": 0.0533,
+          "precision": 0.8615,
+          "avg_delay_days": 0.14,
+          "max_delay_days": 1,
+          "alert_frequency": 0.2384,
+          "n_events": 17,
+          "n_detected": 7,
+          "n_alerts": 231,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        },
+        "HMM": {
+          "strategy": "HMM",
+          "window_days": 1,
+          "recall": 0.4118,
+          "fpr": 0.0633,
+          "precision": 0.8417,
+          "avg_delay_days": 0.14,
+          "max_delay_days": 1,
+          "alert_frequency": 0.2477,
+          "n_events": 17,
+          "n_detected": 7,
+          "n_alerts": 240,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_OR_HMM": {
+          "strategy": "Compound_OR_HMM",
+          "window_days": 1,
+          "recall": 0.4706,
+          "fpr": 0.0633,
+          "precision": 0.8436,
+          "avg_delay_days": 0.25,
+          "max_delay_days": 1,
+          "alert_frequency": 0.2508,
+          "n_events": 17,
+          "n_detected": 8,
+          "n_alerts": 243,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_AND_HMM": {
+          "strategy": "Compound_AND_HMM",
+          "window_days": 1,
+          "recall": 0.3529,
+          "fpr": 0.0533,
+          "precision": 0.8596,
+          "avg_delay_days": 0.0,
+          "max_delay_days": 0,
+          "alert_frequency": 0.2353,
+          "n_events": 17,
+          "n_detected": 6,
+          "n_alerts": 228,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        }
+      },
+      "3": {
+        "Compound": {
+          "strategy": "Compound",
+          "window_days": 3,
+          "recall": 0.4706,
+          "fpr": 0.0533,
+          "precision": 0.8615,
+          "avg_delay_days": 0.38,
+          "max_delay_days": 2,
+          "alert_frequency": 0.2384,
+          "n_events": 17,
+          "n_detected": 8,
+          "n_alerts": 231,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        },
+        "HMM": {
+          "strategy": "HMM",
+          "window_days": 3,
+          "recall": 0.4706,
+          "fpr": 0.0633,
+          "precision": 0.8417,
+          "avg_delay_days": 0.38,
+          "max_delay_days": 2,
+          "alert_frequency": 0.2477,
+          "n_events": 17,
+          "n_detected": 8,
+          "n_alerts": 240,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_OR_HMM": {
+          "strategy": "Compound_OR_HMM",
+          "window_days": 3,
+          "recall": 0.5294,
+          "fpr": 0.0633,
+          "precision": 0.8436,
+          "avg_delay_days": 0.44,
+          "max_delay_days": 2,
+          "alert_frequency": 0.2508,
+          "n_events": 17,
+          "n_detected": 9,
+          "n_alerts": 243,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_AND_HMM": {
+          "strategy": "Compound_AND_HMM",
+          "window_days": 3,
+          "recall": 0.4118,
+          "fpr": 0.0533,
+          "precision": 0.8596,
+          "avg_delay_days": 0.29,
+          "max_delay_days": 2,
+          "alert_frequency": 0.2353,
+          "n_events": 17,
+          "n_detected": 7,
+          "n_alerts": 228,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        }
+      },
+      "5": {
+        "Compound": {
+          "strategy": "Compound",
+          "window_days": 5,
+          "recall": 0.4706,
+          "fpr": 0.0533,
+          "precision": 0.8615,
+          "avg_delay_days": 0.38,
+          "max_delay_days": 2,
+          "alert_frequency": 0.2384,
+          "n_events": 17,
+          "n_detected": 8,
+          "n_alerts": 231,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        },
+        "HMM": {
+          "strategy": "HMM",
+          "window_days": 5,
+          "recall": 0.5294,
+          "fpr": 0.0633,
+          "precision": 0.8417,
+          "avg_delay_days": 0.78,
+          "max_delay_days": 4,
+          "alert_frequency": 0.2477,
+          "n_events": 17,
+          "n_detected": 9,
+          "n_alerts": 240,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_OR_HMM": {
+          "strategy": "Compound_OR_HMM",
+          "window_days": 5,
+          "recall": 0.5294,
+          "fpr": 0.0633,
+          "precision": 0.8436,
+          "avg_delay_days": 0.44,
+          "max_delay_days": 2,
+          "alert_frequency": 0.2508,
+          "n_events": 17,
+          "n_detected": 9,
+          "n_alerts": 243,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_AND_HMM": {
+          "strategy": "Compound_AND_HMM",
+          "window_days": 5,
+          "recall": 0.4706,
+          "fpr": 0.0533,
+          "precision": 0.8596,
+          "avg_delay_days": 0.75,
+          "max_delay_days": 4,
+          "alert_frequency": 0.2353,
+          "n_events": 17,
+          "n_detected": 8,
+          "n_alerts": 228,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        }
+      },
+      "10": {
+        "Compound": {
+          "strategy": "Compound",
+          "window_days": 10,
+          "recall": 0.5882,
+          "fpr": 0.0533,
+          "precision": 0.8615,
+          "avg_delay_days": 1.9,
+          "max_delay_days": 8,
+          "alert_frequency": 0.2384,
+          "n_events": 17,
+          "n_detected": 10,
+          "n_alerts": 231,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        },
+        "HMM": {
+          "strategy": "HMM",
+          "window_days": 10,
+          "recall": 0.5882,
+          "fpr": 0.0633,
+          "precision": 0.8417,
+          "avg_delay_days": 1.5,
+          "max_delay_days": 8,
+          "alert_frequency": 0.2477,
+          "n_events": 17,
+          "n_detected": 10,
+          "n_alerts": 240,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_OR_HMM": {
+          "strategy": "Compound_OR_HMM",
+          "window_days": 10,
+          "recall": 0.5882,
+          "fpr": 0.0633,
+          "precision": 0.8436,
+          "avg_delay_days": 1.2,
+          "max_delay_days": 8,
+          "alert_frequency": 0.2508,
+          "n_events": 17,
+          "n_detected": 10,
+          "n_alerts": 243,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_AND_HMM": {
+          "strategy": "Compound_AND_HMM",
+          "window_days": 10,
+          "recall": 0.5882,
+          "fpr": 0.0533,
+          "precision": 0.8596,
+          "avg_delay_days": 2.2,
+          "max_delay_days": 8,
+          "alert_frequency": 0.2353,
+          "n_events": 17,
+          "n_detected": 10,
+          "n_alerts": 228,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        }
+      },
+      "20": {
+        "Compound": {
+          "strategy": "Compound",
+          "window_days": 20,
+          "recall": 0.8235,
+          "fpr": 0.0533,
+          "precision": 0.8615,
+          "avg_delay_days": 5.43,
+          "max_delay_days": 18,
+          "alert_frequency": 0.2384,
+          "n_events": 17,
+          "n_detected": 14,
+          "n_alerts": 231,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        },
+        "HMM": {
+          "strategy": "HMM",
+          "window_days": 20,
+          "recall": 0.8235,
+          "fpr": 0.0633,
+          "precision": 0.8417,
+          "avg_delay_days": 5.57,
+          "max_delay_days": 18,
+          "alert_frequency": 0.2477,
+          "n_events": 17,
+          "n_detected": 14,
+          "n_alerts": 240,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_OR_HMM": {
+          "strategy": "Compound_OR_HMM",
+          "window_days": 20,
+          "recall": 0.8235,
+          "fpr": 0.0633,
+          "precision": 0.8436,
+          "avg_delay_days": 4.93,
+          "max_delay_days": 18,
+          "alert_frequency": 0.2508,
+          "n_events": 17,
+          "n_detected": 14,
+          "n_alerts": 243,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_AND_HMM": {
+          "strategy": "Compound_AND_HMM",
+          "window_days": 20,
+          "recall": 0.8235,
+          "fpr": 0.0533,
+          "precision": 0.8596,
+          "avg_delay_days": 6.07,
+          "max_delay_days": 18,
+          "alert_frequency": 0.2353,
+          "n_events": 17,
+          "n_detected": 14,
+          "n_alerts": 228,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        }
+      }
+    },
+    "cluster_metrics": {
+      "3": {
+        "Compound": {
+          "strategy": "Compound",
+          "window_days": 3,
+          "recall": 0.2222,
+          "fpr": 0.0533,
+          "precision": 0.8615,
+          "avg_delay_days": 0.0,
+          "max_delay_days": 0,
+          "alert_frequency": 0.2384,
+          "n_events": 9,
+          "n_detected": 2,
+          "n_alerts": 231,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        },
+        "HMM": {
+          "strategy": "HMM",
+          "window_days": 3,
+          "recall": 0.3333,
+          "fpr": 0.0633,
+          "precision": 0.8417,
+          "avg_delay_days": 0.33,
+          "max_delay_days": 1,
+          "alert_frequency": 0.2477,
+          "n_events": 9,
+          "n_detected": 3,
+          "n_alerts": 240,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_OR_HMM": {
+          "strategy": "Compound_OR_HMM",
+          "window_days": 3,
+          "recall": 0.3333,
+          "fpr": 0.0633,
+          "precision": 0.8436,
+          "avg_delay_days": 0.33,
+          "max_delay_days": 1,
+          "alert_frequency": 0.2508,
+          "n_events": 9,
+          "n_detected": 3,
+          "n_alerts": 243,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_AND_HMM": {
+          "strategy": "Compound_AND_HMM",
+          "window_days": 3,
+          "recall": 0.2222,
+          "fpr": 0.0533,
+          "precision": 0.8596,
+          "avg_delay_days": 0.0,
+          "max_delay_days": 0,
+          "alert_frequency": 0.2353,
+          "n_events": 9,
+          "n_detected": 2,
+          "n_alerts": 228,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        }
+      },
+      "5": {
+        "Compound": {
+          "strategy": "Compound",
+          "window_days": 5,
+          "recall": 0.2222,
+          "fpr": 0.0533,
+          "precision": 0.8615,
+          "avg_delay_days": 0.0,
+          "max_delay_days": 0,
+          "alert_frequency": 0.2384,
+          "n_events": 9,
+          "n_detected": 2,
+          "n_alerts": 231,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        },
+        "HMM": {
+          "strategy": "HMM",
+          "window_days": 5,
+          "recall": 0.3333,
+          "fpr": 0.0633,
+          "precision": 0.8417,
+          "avg_delay_days": 0.33,
+          "max_delay_days": 1,
+          "alert_frequency": 0.2477,
+          "n_events": 9,
+          "n_detected": 3,
+          "n_alerts": 240,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_OR_HMM": {
+          "strategy": "Compound_OR_HMM",
+          "window_days": 5,
+          "recall": 0.3333,
+          "fpr": 0.0633,
+          "precision": 0.8436,
+          "avg_delay_days": 0.33,
+          "max_delay_days": 1,
+          "alert_frequency": 0.2508,
+          "n_events": 9,
+          "n_detected": 3,
+          "n_alerts": 243,
+          "n_false_positives": 38,
+          "n_outside_days": 600
+        },
+        "Compound_AND_HMM": {
+          "strategy": "Compound_AND_HMM",
+          "window_days": 5,
+          "recall": 0.2222,
+          "fpr": 0.0533,
+          "precision": 0.8596,
+          "avg_delay_days": 0.0,
+          "max_delay_days": 0,
+          "alert_frequency": 0.2353,
+          "n_events": 9,
+          "n_detected": 2,
+          "n_alerts": 228,
+          "n_false_positives": 32,
+          "n_outside_days": 600
+        }
+      }
+    },
+    "baselines": {
+      "3": {
+        "random_bernoulli": {
+          "baseline": "random_bernoulli",
+          "alert_probability": 0.25077399380804954,
+          "n_simulations": 500,
+          "window_days": 3,
+          "recall_mean": 0.5755294117647058,
+          "recall_std": 0.12579634224882452,
+          "recall_p05": 0.35294117647058826,
+          "recall_p50": 0.5882352941176471,
+          "recall_p95": 0.7647058823529411,
+          "fpr_mean": 0.2519866666666667,
+          "fpr_p95": 0.28
+        },
+        "block_permutation": {
+          "baseline": "block_permutation",
+          "block_size": 5,
+          "n_simulations": 500,
+          "window_days": 3,
+          "recall_mean": 0.39070588235294124,
+          "recall_std": 0.13250104132253862,
+          "recall_p05": 0.17647058823529413,
+          "recall_p50": 0.35294117647058826,
+          "recall_p95": 0.5882352941176471
+        },
+        "circular_shift": {
+          "baseline": "circular_shift",
+          "n_simulations": 500,
+          "window_days": 3,
+          "recall_mean": 0.29411764705882354,
+          "recall_std": 0.12973222354908445,
+          "recall_p05": 0.11764705882352941,
+          "recall_p50": 0.29411764705882354,
+          "recall_p95": 0.5294117647058824
+        }
+      },
+      "5": {
+        "random_bernoulli": {
+          "baseline": "random_bernoulli",
+          "alert_probability": 0.25077399380804954,
+          "n_simulations": 500,
+          "window_days": 5,
+          "recall_mean": 0.6532941176470588,
+          "recall_std": 0.12110740464648563,
+          "recall_p05": 0.47058823529411764,
+          "recall_p50": 0.6470588235294118,
+          "recall_p95": 0.8235294117647058,
+          "fpr_mean": 0.2519866666666667,
+          "fpr_p95": 0.28
+        },
+        "block_permutation": {
+          "baseline": "block_permutation",
+          "block_size": 5,
+          "n_simulations": 500,
+          "window_days": 5,
+          "recall_mean": 0.424,
+          "recall_std": 0.13259110597654372,
+          "recall_p05": 0.23235294117647076,
+          "recall_p50": 0.4117647058823529,
+          "recall_p95": 0.6470588235294118
+        },
+        "circular_shift": {
+          "baseline": "circular_shift",
+          "n_simulations": 500,
+          "window_days": 5,
+          "recall_mean": 0.31070588235294117,
+          "recall_std": 0.1296051496264272,
+          "recall_p05": 0.11764705882352941,
+          "recall_p50": 0.29411764705882354,
+          "recall_p95": 0.5294117647058824
+        }
+      }
+    },
+    "clusters": [
+      {
+        "cluster_id": "CLUSTER_000",
+        "event_ids": [
+          "CRASH_20220128",
+          "VOLSPIKE_20220316",
+          "VOLSPIKE_20220427",
+          "CRASH_20220509"
+        ],
+        "start_date": "2022-01-28",
+        "end_date": "2022-06-01",
+        "event_types": [
+          "crash",
+          "vol_spike",
+          "vol_spike",
+          "crash"
+        ]
+      },
+      {
+        "cluster_id": "CLUSTER_001",
+        "event_ids": [
+          "RALLY_20220620"
+        ],
+        "start_date": "2022-06-20",
+        "end_date": "2022-07-27",
+        "event_types": [
+          "rally"
+        ]
+      },
+      {
+        "cluster_id": "CLUSTER_002",
+        "event_ids": [
+          "CRASH_20220919",
+          "LIQDRY_20220920"
+        ],
+        "start_date": "2022-09-19",
+        "end_date": "2022-11-30",
+        "event_types": [
+          "crash",
+          "liq_dry"
+        ]
+      },
+      {
+        "cluster_id": "CLUSTER_003",
+        "event_ids": [
+          "CRASH_20230824"
+        ],
+        "start_date": "2023-08-24",
+        "end_date": "2023-09-19",
+        "event_types": [
+          "crash"
+        ]
+      },
+      {
+        "cluster_id": "CLUSTER_004",
+        "event_ids": [
+          "VOLSPIKE_20240117",
+          "CRASH_20240123",
+          "RALLY_20240223"
+        ],
+        "start_date": "2024-01-17",
+        "end_date": "2024-04-03",
+        "event_types": [
+          "vol_spike",
+          "crash",
+          "rally"
+        ]
+      },
+      {
+        "cluster_id": "CLUSTER_005",
+        "event_ids": [
+          "RALLY_20240927",
+          "VOLSPIKE_20240927",
+          "CRASH_20241010"
+        ],
+        "start_date": "2024-09-27",
+        "end_date": "2024-12-26",
+        "event_types": [
+          "rally",
+          "vol_spike",
+          "crash"
+        ]
+      },
+      {
+        "cluster_id": "CLUSTER_006",
+        "event_ids": [
+          "CRASH_20250106"
+        ],
+        "start_date": "2025-01-06",
+        "end_date": "2025-02-13",
+        "event_types": [
+          "crash"
+        ]
+      },
+      {
+        "cluster_id": "CLUSTER_007",
+        "event_ids": [
+          "CRASH_20250408"
+        ],
+        "start_date": "2025-04-08",
+        "end_date": "2025-05-14",
+        "event_types": [
+          "crash"
+        ]
+      },
+      {
+        "cluster_id": "CLUSTER_008",
+        "event_ids": [
+          "RALLY_20250825"
+        ],
+        "start_date": "2025-08-25",
+        "end_date": "2025-10-23",
+        "event_types": [
+          "rally"
+        ]
+      }
+    ]
+  },
+  "rolling_validation": {
+    "n_windows": 16,
+    "refit_points": [
+      {
+        "train_start": "2020-01-02",
+        "train_end": "2022-01-27",
+        "test_start": "2022-01-28",
+        "test_end": "2022-05-10",
+        "threshold": 0.8700595238095238
+      },
+      {
+        "train_start": "2020-04-09",
+        "train_end": "2022-05-10",
+        "test_start": "2022-05-11",
+        "test_end": "2022-08-08",
+        "threshold": 0.8618928494512431
+      },
+      {
+        "train_start": "2020-07-14",
+        "train_end": "2022-08-08",
+        "test_start": "2022-08-09",
+        "test_end": "2022-11-11",
+        "threshold": 0.8889285714285451
+      },
+      {
+        "train_start": "2020-10-19",
+        "train_end": "2022-11-11",
+        "test_start": "2022-11-14",
+        "test_end": "2023-02-16",
+        "threshold": 0.8970973835462277
+      },
+      {
+        "train_start": "2021-01-15",
+        "train_end": "2023-02-16",
+        "test_start": "2023-02-17",
+        "test_end": "2023-05-22",
+        "threshold": 0.8902973891294741
+      },
+      {
+        "train_start": "2021-04-22",
+        "train_end": "2023-05-22",
+        "test_start": "2023-05-23",
+        "test_end": "2023-08-21",
+        "threshold": 0.8817857142857127
+      },
+      {
+        "train_start": "2021-07-26",
+        "train_end": "2023-08-21",
+        "test_start": "2023-08-22",
+        "test_end": "2023-11-24",
+        "threshold": 0.8849300017797828
+      },
+      {
+        "train_start": "2021-11-01",
+        "train_end": "2023-11-24",
+        "test_start": "2023-11-27",
+        "test_end": "2024-03-01",
+        "threshold": 0.8797012016313912
+      },
+      {
+        "train_start": "2022-01-28",
+        "train_end": "2024-03-01",
+        "test_start": "2024-03-04",
+        "test_end": "2024-06-05",
+        "threshold": 0.8595833333333333
+      },
+      {
+        "train_start": "2022-05-11",
+        "train_end": "2024-06-05",
+        "test_start": "2024-06-06",
+        "test_end": "2024-09-03",
+        "threshold": 0.8986666864881269
+      },
+      {
+        "train_start": "2022-08-09",
+        "train_end": "2024-09-03",
+        "test_start": "2024-09-04",
+        "test_end": "2024-12-10",
+        "threshold": 0.8735118957383917
+      },
+      {
+        "train_start": "2022-11-14",
+        "train_end": "2024-12-10",
+        "test_start": "2024-12-11",
+        "test_end": "2025-03-18",
+        "threshold": 0.893452380952381
+      },
+      {
+        "train_start": "2023-02-17",
+        "train_end": "2025-03-18",
+        "test_start": "2025-03-19",
+        "test_end": "2025-06-20",
+        "threshold": 0.8454956739457344
+      },
+      {
+        "train_start": "2023-05-23",
+        "train_end": "2025-06-20",
+        "test_start": "2025-06-23",
+        "test_end": "2025-09-17",
+        "threshold": 0.8728768829103924
+      },
+      {
+        "train_start": "2023-08-22",
+        "train_end": "2025-09-17",
+        "test_start": "2025-09-18",
+        "test_end": "2025-12-23",
+        "threshold": 0.7291202943422799
+      },
+      {
+        "train_start": "2023-11-27",
+        "train_end": "2025-12-23",
+        "test_start": "2025-12-24",
+        "test_end": "2025-12-31",
+        "threshold": 0.8359523809523789
+      }
+    ],
+    "flag_rate": 0.09253417455310199
+  }
+}

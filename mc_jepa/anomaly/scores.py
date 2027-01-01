@@ -4,11 +4,29 @@ Instead of a single anomaly score, we compute a vector of distinct anomaly
 dimensions. Each dimension captures a different type of market surprise and
 should NOT be collapsed into a single "trade signal."
 
-The vector combines:
-  - JEPA prediction errors (A^U, A^C, A^idio) — from export_anomaly_scores.py
-  - Statistical baselines (rolling MAD, Mahalanobis, PCA residual, etc.)
-  - Data quality scores — from data_quality.py (KEPT SEPARATE)
-  - Execution scores — from execution.py (KEPT SEPARATE)
+JEPA condition decomposition (v2 — corrected semantics):
+
+    e_U = u - û_U          unconditional error vector
+    d   = û_C - û_U        condition correction vector
+
+    A^U = ||e_U||^2 / D                       unconditional error
+    A^C = ||e_U - d||^2 / D                   conditional (residual) error
+    A^U - A^C = (2 e_U^T d - ||d||^2) / D    condition gain (signed)
+
+    M         = ||d||^2 / D                   condition magnitude
+    Alignment = e_U^T d / (||e_U|| ||d|| + ε) direction consistency
+    Gain      = A^U - A^C                     total error improvement
+    Degradation = max(A^C - A^U, 0)           condition made things worse
+
+CRITICAL SEMANTIC NOTE (v2 correction):
+    A^U - A^C  is the error REDUCTION from adding market condition.
+               High value = market condition EXPLAINS the move (common shock).
+               NOT idiosyncratic anomaly.
+    A^C        is the RESIDUAL error after conditioning.
+               High value = UNEXPLAINED error (true idiosyncratic candidate).
+               NOT market surprise.
+
+    The v1 code had these two semantics INVERTED. This was fixed in v2.
 
 Reference framework:
     anomaly = {
@@ -39,6 +57,8 @@ from mc_jepa.anomaly.statistical import (
     extreme_value_threshold,
 )
 
+_EPS = 1e-10
+
 
 @dataclass
 class AnomalyVector:
@@ -49,10 +69,22 @@ class AnomalyVector:
     """
 
     # --- JEPA-based scores (from export_anomaly_scores.py) ---
-    price_surprise: float = 0.0        # A^U: unconditional JEPA prediction error
-    market_surprise: float = 0.0       # A^U - A^idio: common/market component
-    idiosyncratic_surprise: float = 0.0  # A^idio = A^U - A^C: stock-specific component
-    condition_explained: float = 0.0   # 1 - A^C/A^U: share explained by market condition
+    # Core error measures
+    unconditional_error: float = 0.0   # A^U = ||u - û_U||^2 / D
+    conditional_error: float = 0.0     # A^C = ||u - û_C||^2 / D (residual after conditioning)
+
+    # Condition decomposition (v2)
+    condition_gain: float = 0.0        # A^U - A^C (signed): error reduction from condition
+    condition_explained: float = 0.0   # (A^U - A^C) / max(A^U, ε): share of error explained
+    positive_condition_gain: float = 0.0  # max(A^U - A^C, 0): condition helped
+    condition_degradation: float = 0.0    # max(A^C - A^U, 0): condition hurt
+    condition_magnitude: float = 0.0      # M = ||d||^2 / D: size of condition correction
+    condition_alignment: float = 0.0      # cos(e_U, d): direction consistency [-1, 1]
+
+    # Legacy aliases (deprecated — use the fields above)
+    price_surprise: float = 0.0        # DEPRECATED: alias for unconditional_error
+    market_surprise: float = 0.0       # DEPRECATED: was incorrectly A^C; use conditional_error
+    idiosyncratic_surprise: float = 0.0  # DEPRECATED: was incorrectly A^U-A^C; use conditional_error
 
     # --- Statistical baseline scores ---
     volume_surprise: float = 0.0       # robust z-score of volume vs rolling MAD
@@ -81,12 +113,16 @@ class AnomalyVector:
     def microstructure_scores(self) -> dict[str, float]:
         """Return only the microstructure anomaly scores (excludes data/execution)."""
         return {
-            "price_surprise": self.price_surprise,
+            "unconditional_error": self.unconditional_error,
+            "conditional_error": self.conditional_error,
+            "condition_gain": self.condition_gain,
+            "condition_explained": self.condition_explained,
+            "condition_degradation": self.condition_degradation,
+            "condition_magnitude": self.condition_magnitude,
+            "condition_alignment": self.condition_alignment,
             "volume_surprise": self.volume_surprise,
             "volatility_surprise": self.volatility_surprise,
-            "market_surprise": self.market_surprise,
             "sector_surprise": self.sector_surprise,
-            "idiosyncratic_surprise": self.idiosyncratic_surprise,
             "liquidity_surprise": self.liquidity_surprise,
             "embedding_ood": self.embedding_ood,
             "pca_residual_score": self.pca_residual_score,
@@ -107,8 +143,9 @@ class AnomalyVector:
         """
         if weights is None:
             weights = {
-                "price_surprise": 0.20,
-                "idiosyncratic_surprise": 0.25,
+                "unconditional_error": 0.20,
+                "conditional_error": 0.25,
+                "condition_degradation": 0.10,
                 "volume_surprise": 0.15,
                 "volatility_surprise": 0.15,
                 "liquidity_surprise": 0.10,
@@ -126,6 +163,9 @@ def compute_anomaly_vector(
     # JEPA scores (from export_anomaly_scores.py output)
     jepa_a_u: float = 0.0,
     jepa_a_c: float = 0.0,
+    # Condition decomposition (v2 — from export tool)
+    jepa_condition_magnitude: float = 0.0,
+    jepa_condition_alignment: float = 0.0,
     # Raw bar data for statistical baselines
     returns: np.ndarray | None = None,
     volumes: np.ndarray | None = None,
@@ -151,8 +191,10 @@ def compute_anomaly_vector(
     """Compute the full multi-dimensional anomaly vector.
 
     Args:
-        jepa_a_u: Unconditional JEPA prediction error ||u - û^U||^2.
-        jepa_a_c: Conditional JEPA prediction error ||u - û^C||^2.
+        jepa_a_u: Unconditional JEPA prediction error ||u - û^U||^2 / D.
+        jepa_a_c: Conditional JEPA prediction error ||u - û^C||^2 / D.
+        jepa_condition_magnitude: M = ||û^C - û^U||^2 / D (condition correction size).
+        jepa_condition_alignment: cos(e_U, d) in [-1, 1] (direction consistency).
         returns: array of recent 1-min returns for statistical baselines.
         volumes: array of recent 1-min volumes.
         closes: array of recent 1-min closes.
@@ -177,16 +219,36 @@ def compute_anomaly_vector(
         data_quality=data_quality_score,
     )
 
-    # --- JEPA-based scores ---
-    vec.price_surprise = float(jepa_a_u)
-    if jepa_a_u > 1e-10:
-        vec.condition_explained = float(max(0.0, 1.0 - jepa_a_c / jepa_a_u))
-        vec.idiosyncratic_surprise = float(max(0.0, jepa_a_u - jepa_a_c))
-        vec.market_surprise = float(max(0.0, jepa_a_c))
+    # --- JEPA-based scores (v2 corrected semantics) ---
+    a_u = float(jepa_a_u)
+    a_c = float(jepa_a_c)
+
+    vec.unconditional_error = a_u
+    vec.conditional_error = a_c
+
+    # Condition gain: A^U - A^C (signed)
+    #   Positive = condition REDUCED error (market explains the move)
+    #   Negative = condition INCREASED error (condition made things worse)
+    condition_gain = a_u - a_c
+    vec.condition_gain = condition_gain
+    vec.positive_condition_gain = max(condition_gain, 0.0)
+    vec.condition_degradation = max(-condition_gain, 0.0)
+
+    # Condition explained share: (A^U - A^C) / max(A^U, eps)
+    #   Can be negative when condition degrades performance
+    if a_u > _EPS:
+        vec.condition_explained = condition_gain / a_u
     else:
         vec.condition_explained = 0.0
-        vec.idiosyncratic_surprise = 0.0
-        vec.market_surprise = 0.0
+
+    # Condition magnitude and alignment (from export tool)
+    vec.condition_magnitude = float(jepa_condition_magnitude)
+    vec.condition_alignment = float(jepa_condition_alignment)
+
+    # Legacy aliases (deprecated)
+    vec.price_surprise = a_u
+    vec.market_surprise = a_c  # NOTE: v1 incorrectly used this as "market"; it's residual error
+    vec.idiosyncratic_surprise = a_c  # NOTE: v1 incorrectly used A^U-A^C; true idio candidate is A^C
 
     # --- Volume surprise (rolling MAD) ---
     if volumes is not None and len(volumes) > 10:

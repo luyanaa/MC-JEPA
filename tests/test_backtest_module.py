@@ -567,7 +567,12 @@ class TestNoInterference:
         from mc_jepa.models.qtsmfjepa.modeling_qtsmfjepa import QTSMFJepaModel  # noqa: F401
 
     def test_git_status_only_new_files(self):
-        """This test documents that backtest module is purely additive."""
+        """Verify that ORIGINAL MC-JEPA files are not modified.
+
+        Our own files (tools/backtest/, mc_jepa/anomaly/, tools/export_*.py,
+        tools/build_event_dataset.py) may be modified across iterations.
+        The constraint is: no changes to pre-existing MC-JEPA model/training code.
+        """
         import subprocess
         result = subprocess.run(
             ["git", "status", "--short"],
@@ -576,6 +581,22 @@ class TestNoInterference:
         )
         lines = result.stdout.strip().split("\n")
         modified = [l for l in lines if l.startswith(" M") or l.startswith("M ")]
-        # Filter out pre-existing modifications (none expected from backtest work)
-        backtest_modified = [l for l in modified if "backtest" in l]
-        assert len(backtest_modified) == 0, f"Backtest modified existing files: {backtest_modified}"
+
+        # Files we own and may modify across iterations
+        our_paths = (
+            "tools/backtest/",
+            "mc_jepa/anomaly/",
+            "tools/export_anomaly_scores.py",
+            "tools/build_event_dataset.py",
+            "tests/test_anomaly_module.py",
+            "tests/test_backtest_module.py",
+        )
+
+        # Check that no ORIGINAL MC-JEPA files are modified
+        original_modified = [
+            l for l in modified
+            if not any(our in l for our in our_paths)
+        ]
+        assert len(original_modified) == 0, (
+            f"Original MC-JEPA files modified: {original_modified}"
+        )

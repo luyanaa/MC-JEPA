@@ -181,11 +181,47 @@ class TestAnomalyVector:
             timestamp=20240101100000,
             session="morning",
         )
-        assert vec.price_surprise == 2.5
-        assert vec.idiosyncratic_surprise == 2.0  # 2.5 - 0.5
-        assert vec.market_surprise == 0.5
-        assert vec.condition_explained == 0.8  # 1 - 0.5/2.5
+        # v2 corrected semantics
+        assert vec.unconditional_error == 2.5       # A^U
+        assert vec.conditional_error == 0.5          # A^C (residual, NOT market_surprise)
+        assert vec.condition_gain == 2.0             # A^U - A^C (condition HELPED)
+        assert vec.positive_condition_gain == 2.0
+        assert vec.condition_degradation == 0.0
+        assert vec.condition_explained == 0.8        # (2.5-0.5)/2.5
         assert vec.symbol == "TEST"
+
+        # Legacy aliases still work
+        assert vec.price_surprise == 2.5
+
+    def test_compute_vector_condition_degradation(self):
+        """Test the case where condition makes things WORSE (A^C > A^U)."""
+        from mc_jepa.anomaly.scores import compute_anomaly_vector
+        vec = compute_anomaly_vector(
+            jepa_a_u=2.0,
+            jepa_a_c=5.0,  # condition DEGRADED performance
+            symbol="TEST",
+            timestamp=20240101100000,
+        )
+        assert vec.unconditional_error == 2.0
+        assert vec.conditional_error == 5.0
+        assert vec.condition_gain == -3.0            # negative: condition hurt
+        assert vec.positive_condition_gain == 0.0
+        assert vec.condition_degradation == 3.0      # max(A^C - A^U, 0)
+        assert vec.condition_explained == -1.5       # (2-5)/2 = -1.5 (negative!)
+
+    def test_compute_vector_with_condition_decomposition(self):
+        """Test M and Alignment fields from export tool."""
+        from mc_jepa.anomaly.scores import compute_anomaly_vector
+        vec = compute_anomaly_vector(
+            jepa_a_u=2.5,
+            jepa_a_c=0.5,
+            jepa_condition_magnitude=1.2,
+            jepa_condition_alignment=0.85,
+            symbol="TEST",
+            timestamp=20240101100000,
+        )
+        assert vec.condition_magnitude == 1.2
+        assert vec.condition_alignment == 0.85
 
     def test_vector_to_dict(self):
         from mc_jepa.anomaly.scores import AnomalyVector
@@ -202,14 +238,16 @@ class TestAnomalyVector:
     def test_microstructure_scores_excludes_data_quality(self):
         from mc_jepa.anomaly.scores import AnomalyVector
         vec = AnomalyVector(
-            price_surprise=1.0,
+            unconditional_error=1.0,
             data_quality=0.9,
             execution_surprise=0.8,
         )
         micro = vec.microstructure_scores()
         assert "data_quality" not in micro
         assert "execution_surprise" not in micro
-        assert "price_surprise" in micro
+        assert "unconditional_error" in micro
+        assert "conditional_error" in micro
+        assert "condition_gain" in micro
 
     def test_is_data_usable(self):
         from mc_jepa.anomaly.scores import AnomalyVector
