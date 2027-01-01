@@ -71,34 +71,62 @@ def detect_price_spikes(
     return spike_mask, indices
 
 
-def detect_ohlc_inconsistencies(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
+def detect_ohlc_inconsistencies(
+    df: pd.DataFrame,
+    limit_prices: tuple[float, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
     """Detect OHLC bar inconsistencies.
 
-    Checks:
+    P0 fix (A-share limit-up/limit-down false positives): the old code
+    counted O=H=L=C with volume>0 as an inconsistency and ``assess_data_quality``
+    marked the ENTIRE stock-day unusable if even one such bar existed.
+    In A-share 1-min data, limit-sealed bars (一字涨跌停) and low-priced
+    stocks with no price change within a minute are extremely common — the
+    old rule mass-excluded precisely the most important extreme-market
+    samples.
+
+    Now returns SEPARATE hard and soft masks:
+
+    Hard violations (mathematical impossibilities — true data errors):
       - high < low
       - close > high or close < low
       - open > high or open < low
-      - high == low == open == close with nonzero volume (possible bad tick)
+
+    Soft warnings (common market behavior, NOT data errors):
+      - O=H=L=C with volume>0 (limit-sealed bars, single-minute no-change
+        bars on low-priced stocks). Exempted entirely when ``limit_prices``
+        (limit_down, limit_up) is supplied and the bar price equals either
+        limit price.
+
+    Args:
+        df: DataFrame with [open, high, low, close, volume].
+        limit_prices: optional (limit_down, limit_up) prices for the day.
+            All-equal bars priced exactly at either limit are exempted
+            from the soft warning.
+
+    Returns:
+        (hard_mask, soft_mask, issues)
     """
-    issues = []
-    mask = np.zeros(len(df), dtype=bool)
+    issues: list[str] = []
+    hard_mask = np.zeros(len(df), dtype=bool)
+    soft_mask = np.zeros(len(df), dtype=bool)
 
     high_lt_low = df["high"] < df["low"]
     if high_lt_low.any():
-        mask |= high_lt_low.to_numpy()
-        issues.append(f"high<low at {high_lt_low.sum()} bars")
+        hard_mask |= high_lt_low.to_numpy()
+        issues.append(f"HARD high<low at {int(high_lt_low.sum())} bars")
 
     close_outside = (df["close"] > df["high"]) | (df["close"] < df["low"])
     if close_outside.any():
-        mask |= close_outside.to_numpy()
-        issues.append(f"close outside [low,high] at {close_outside.sum()} bars")
+        hard_mask |= close_outside.to_numpy()
+        issues.append(f"HARD close outside [low,high] at {int(close_outside.sum())} bars")
 
     open_outside = (df["open"] > df["high"]) | (df["open"] < df["low"])
     if open_outside.any():
-        mask |= open_outside.to_numpy()
-        issues.append(f"open outside [low,high] at {open_outside.sum()} bars")
+        hard_mask |= open_outside.to_numpy()
+        issues.append(f"HARD open outside [low,high] at {int(open_outside.sum())} bars")
 
-    # All-equal OHLC with volume is suspicious (could be a halted stock or bad data)
+    # All-equal OHLC with volume: SOFT warning (was hard — the P0 bug).
     if "volume" in df.columns:
         all_equal = (
             (df["open"] == df["close"])
@@ -106,11 +134,18 @@ def detect_ohlc_inconsistencies(df: pd.DataFrame) -> tuple[np.ndarray, list[str]
             & (df["high"] == df["low"])
             & (df["volume"] > 0)
         )
+        if limit_prices is not None:
+            limit_down, limit_up = limit_prices
+            at_limit = (df["close"] == limit_down) | (df["close"] == limit_up)
+            all_equal = all_equal & ~at_limit  # exempt limit-sealed bars
         if all_equal.any():
-            mask |= all_equal.to_numpy()
-            issues.append(f"OHLC all-equal with volume>0 at {all_equal.sum()} bars")
+            soft_mask |= all_equal.to_numpy()
+            issues.append(
+                f"SOFT OHLC all-equal with volume>0 at {int(all_equal.sum())} bars "
+                f"(limit-sealed / low-price no-change bars are normal in A-shares)"
+            )
 
-    return mask, issues
+    return hard_mask, soft_mask, issues
 
 
 def detect_missing_bars(
@@ -203,8 +238,22 @@ def assess_data_quality(
     price_spike_threshold: float = 0.20,
     stale_max_consecutive: int = 5,
     adjustment_dates: np.ndarray | None = None,
+    limit_prices: tuple[float, float] | None = None,
+    max_hard_violations: int = 0,
 ) -> DataQualityReport:
     """Comprehensive data quality assessment for one stock-day of 1-min bars.
+
+    P0 fix (A-share limit-up/limit-down false positives):
+      - ``is_usable`` is now determined ONLY by hard checks (mathematical
+        impossibilities: high<low, OHLC out of bounds, price spikes beyond
+        plausible limits, adjustment errors, negative volume). Soft warnings
+        (all-equal OHLC bars, stale prices) contribute to ``overall_score``
+        but NEVER make a day unusable — limit-sealed bars and low-price
+        no-change bars are normal A-share behavior.
+      - ``limit_prices`` (limit_down, limit_up) exempts limit-sealed bars
+        from even the soft warning.
+      - ``max_hard_violations`` allows tolerating a small number of hard
+        bad bars (default 0 = strict).
 
     Args:
         df: DataFrame with columns [open, high, low, close, volume] and
@@ -215,6 +264,8 @@ def assess_data_quality(
         price_spike_threshold: |return| threshold for spike detection.
         stale_max_consecutive: max consecutive identical closes before flagging.
         adjustment_dates: known corporate action dates for adjustment checking.
+        limit_prices: optional (limit_down, limit_up) for limit-bar exemption.
+        max_hard_violations: tolerated number of hard-violation bars.
 
     Returns:
         DataQualityReport with per-check scores and overall usability flag.
@@ -235,23 +286,27 @@ def assess_data_quality(
     if n < expected_bars_per_day * 0.5:
         details["bar_count"] = [f"only {n}/{expected_bars_per_day} bars"]
 
-    # 2. OHLC consistency
-    ohlc_mask, ohlc_issues = detect_ohlc_inconsistencies(df)
-    flags["ohlc_consistency"] = ohlc_mask.mean() if n > 0 else 0.0
+    # 2. OHLC consistency — HARD (mathematical) vs SOFT (market behavior)
+    hard_mask, soft_mask, ohlc_issues = detect_ohlc_inconsistencies(df, limit_prices)
+    n_hard = int(hard_mask.sum())
+    flags["ohlc_consistency"] = hard_mask.mean() if n > 0 else 0.0       # hard only
+    flags["ohlc_all_equal_soft"] = soft_mask.mean() if n > 0 else 0.0    # soft, informational
     if ohlc_issues:
         details["ohlc_consistency"] = ohlc_issues
 
-    # 3. Price spikes
+    # 3. Price spikes (hard: beyond plausible 1-min moves)
+    n_spikes = 0
     if "close" in df.columns and n > 1:
         returns = df["close"].pct_change().fillna(0).to_numpy()
         spike_mask, spike_idx = detect_price_spikes(returns, threshold=price_spike_threshold)
+        n_spikes = int(spike_mask.sum())
         flags["price_spikes"] = spike_mask.mean()
         if spike_idx:
             details["price_spikes"] = [f"bar {i}: ret={returns[i]:.4f}" for i in spike_idx[:10]]
     else:
         flags["price_spikes"] = 0.0
 
-    # 4. Stale prices
+    # 4. Stale prices (SOFT warning — common on illiquid/limit-sealed stocks)
     if "close" in df.columns and "volume" in df.columns and n > 1:
         stale_mask, stale_idx = detect_stale_prices(
             df["close"].to_numpy(), df["volume"].to_numpy(),
@@ -263,39 +318,45 @@ def assess_data_quality(
     else:
         flags["stale_prices"] = 0.0
 
-    # 5. Adjustment discontinuities
+    # 5. Adjustment discontinuities (hard)
+    n_adj = 0
     if adjustment_dates is not None and "close" in df.columns and "date_int" in df.columns:
         adj_mask, adj_idx = detect_adjustment_discontinuities(
             df["close"].to_numpy(),
             df["date_int"].to_numpy(),
             adjustment_dates,
         )
+        n_adj = len(adj_idx)
         flags["adjustment_errors"] = adj_mask.mean() if len(adj_mask) > 0 else 0.0
         if adj_idx:
             details["adjustment_errors"] = [f"bar {i}" for i in adj_idx]
     else:
         flags["adjustment_errors"] = 0.0
 
-    # 6. Volume sanity
+    # 6. Volume sanity (hard: negative volume; soft: zero volume with price move)
+    n_neg_vol = 0
     if "volume" in df.columns:
         vol = df["volume"].to_numpy()
-        neg_vol = (vol < 0).mean()
+        neg_vol = (vol < 0)
+        n_neg_vol = int(neg_vol.sum())
         zero_vol_with_move = ((vol == 0) & (df["close"].diff().fillna(0) != 0)).mean()
-        flags["volume_sanity"] = max(neg_vol, zero_vol_with_move)
+        flags["volume_sanity"] = float(max(neg_vol.mean(), zero_vol_with_move))
+        flags["volume_negative_hard"] = float(neg_vol.mean())
     else:
         flags["volume_sanity"] = 0.0
+        flags["volume_negative_hard"] = 0.0
 
-    # Overall score: weighted max of critical checks
+    # Overall score: weighted max of critical checks (soft warnings included
+    # at low weight — they signal review, not exclusion)
     critical_checks = ["ohlc_consistency", "price_spikes", "adjustment_errors"]
     critical_max = max(flags.get(c, 0.0) for c in critical_checks)
-    overall = 0.5 * critical_max + 0.5 * np.mean(list(flags.values()))
+    overall = 0.5 * critical_max + 0.5 * float(np.mean(list(flags.values())))
 
-    # Usability: fail if any critical check has ANY flagged bars, or bar count is severely off.
-    # For price_spikes and ohlc_consistency, even one bad bar can corrupt downstream analysis.
+    # Usability: determined ONLY by hard checks.
+    # Soft warnings (all-equal OHLC, stale prices) never exclude a day.
+    total_hard_bars = n_hard + n_spikes + n_adj + n_neg_vol
     is_usable = (
-        flags.get("ohlc_consistency", 0.0) == 0.0
-        and flags.get("price_spikes", 0.0) == 0.0
-        and flags.get("adjustment_errors", 0.0) == 0.0
+        total_hard_bars <= max_hard_violations
         and bar_count_score < 0.5
     )
 

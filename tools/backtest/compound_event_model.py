@@ -449,11 +449,33 @@ class RegimeHMM:
 
         # Data-driven stress state identification (populated after fit)
         self.stress_state_names: list[str] = []
+        self.stress_col: str = "stress_composite"
 
-    def fit(self, df: pd.DataFrame, feature_cols: list[str]) -> "RegimeHMM":
-        """Fit HMM on intensity features."""
+    def fit(
+        self,
+        df: pd.DataFrame,
+        feature_cols: list[str],
+        stress_col: str = "stress_composite",
+    ) -> "RegimeHMM":
+        """Fit HMM on intensity features.
+
+        Args:
+            df: DataFrame with feature columns.
+            feature_cols: columns used as HMM observations.
+            stress_col: column used to identify stress states (data-driven:
+                states whose mean of this column exceeds the cross-state
+                median are labeled stress states). MUST be explicitly named —
+                never inferred from column position, since callers may append
+                additional features after it.
+        """
         from hmmlearn.hmm import GaussianHMM
 
+        if stress_col not in feature_cols:
+            raise ValueError(
+                f"stress_col {stress_col!r} not found in feature_cols {feature_cols}. "
+                f"Pass stress_col explicitly; it is never inferred from position."
+            )
+        self.stress_col = stress_col
         self.feature_cols = feature_cols
         X = df[feature_cols].dropna().values
 
@@ -486,9 +508,9 @@ class RegimeHMM:
         self._inverse_state_order = np.argsort(order)
 
         # Data-driven identification of "stress states":
-        # A state is "stress-like" if its mean stress_composite (last feature)
-        # is above the median across all states. This works for any n_states.
-        stress_idx = len(feature_cols) - 1  # stress_composite is last feature
+        # A state is "stress-like" if its mean of stress_col (located by NAME,
+        # never by position) is above the median across all states.
+        stress_idx = feature_cols.index(self.stress_col)
         state_stress_means = self.model.means_[:, stress_idx]
         median_stress = np.median(state_stress_means)
         stress_state_indices = [
@@ -785,7 +807,7 @@ class CompoundEventModel:
 
         # Fit HMM on composite features
         hmm_features = ["crash_int", "vol_int", "liq_int", "disp_int", "stress_composite"]
-        self.hmm.fit(intensity_df, hmm_features)
+        self.hmm.fit(intensity_df, hmm_features, stress_col="stress_composite")
 
         # Store frozen training composite_max for causal percentile scoring
         self._train_composite_max_sorted = np.sort(

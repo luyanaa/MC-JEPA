@@ -84,6 +84,62 @@ def _no_autocast(device: torch.device):
     return torch.autocast(device_type=device.type, enabled=False) if device.type in ("cuda", "cpu") else nullcontext()
 
 
+def _validate_export_config(model) -> None:
+    """Fail fast on configurations this export script does NOT implement.
+
+    P0 fix: the old code silently produced wrong scores for unsupported
+    configurations — e.g. market_condition="peer_attn" left ``condition``
+    as None, yielding a_c == a_u and explained == 0 with no error.
+    Better to raise than to emit plausible-looking garbage.
+
+    Supported (matching forward() semantics replicated here):
+      - market_condition == "loo_mean"
+      - condition_predictor in {"factor", ...} (factor path implemented)
+      - target_mode == "single"
+      - no daily_lookback / fund_features (encoder inputs not replicated)
+    """
+    config = model.config
+
+    mc = getattr(config, "market_condition", "loo_mean")
+    if mc != "loo_mean":
+        raise NotImplementedError(
+            f"export_anomaly_scores only implements market_condition='loo_mean'; "
+            f"checkpoint has {mc!r}. For 'peer_attn' the condition requires "
+            f"_peer_attention over target-encoded context keys/values, which is "
+            f"not replicated here. Silent fallback would produce a_c == a_u."
+        )
+
+    tm = getattr(config, "target_mode", "single")
+    if tm != "single":
+        raise NotImplementedError(
+            f"export_anomaly_scores only implements target_mode='single'; "
+            f"checkpoint has {tm!r}. In factorized mode stock_pred predicts a "
+            f"residual, not u_valid, so A^U/A^C would be computed against the "
+            f"wrong target."
+        )
+
+    if getattr(config, "daily_lookback", 0) and config.daily_lookback > 0:
+        raise NotImplementedError(
+            "checkpoint uses daily_lookback>0 (daily-bar encoder input); "
+            "this export script does not replicate the daily input path."
+        )
+    if getattr(config, "fund_features", 0) and config.fund_features > 0:
+        raise NotImplementedError(
+            "checkpoint uses fund_features>0 (fundamental encoder input); "
+            "this export script does not replicate the fund input path."
+        )
+
+    # P0 fix: running target stats MUST be initialized. Otherwise eval-mode
+    # _target_stats falls back to per-micro-batch live mean/var and scores
+    # drift with batch composition.
+    if not bool(getattr(model, "target_stats_initialized", False)):
+        raise RuntimeError(
+            "model.target_stats_initialized is False. In eval mode _target_stats "
+            "would fall back to per-batch live moments, making scores depend on "
+            "batch composition. Refusing to export."
+        )
+
+
 @torch.no_grad()
 def compute_anomaly_scores_for_batch(
     model,
@@ -129,6 +185,7 @@ def compute_anomaly_scores_for_batch(
             enc_pos: [S] panel slot index for each scored stock
     """
     config = model.config
+    _validate_export_config(model)
     B, N = context.shape[:2]
     mask = symbol_mask.bool()
     H = len(config.horizons)
@@ -190,7 +247,11 @@ def compute_anomaly_scores_for_batch(
         horizon_expanded = horizon_emb[None].expand(S, -1, -1)  # [S, H, D]
         stock_inputs = [mixed[enc_mask][:, None].expand(S, H, -1)]  # [S, H, D]
         if config.use_peer_context and model.peer_pooler is not None:
-            _, peers = model._pool(z, mask)
+            # P0 fix: forward() calls encode(context, enc_mask) which pools
+            # with enc_mask — NOT the full mask. Using the full mask here
+            # polluted the softmax denominator with zero-encoded slots when
+            # score_all=False (z is only encoded on enc_mask).
+            _, peers = model._pool(z, enc_mask)
             stock_inputs.append(peers[enc_mask][:, None].expand(S, H, -1))
 
         stock_pred_cond = None
@@ -370,6 +431,17 @@ def export_anomaly_scores(
     print(f"Date range: {start}..{end}, symbol_major_dir={symbol_major_dir}")
 
     target_block_len = int(config.target_block_len)
+    # P0 fix: target_window determines the available-bar offset formula.
+    #   "block" (default): target block = bars [t+h, t+h+L)  → last bar t+h+L-1
+    #   "end":             target block = bars [t+h-L+1, t+h] → last bar t+h
+    # The old code always used the "block" formula, over-counting by L-1
+    # bars for "end" checkpoints.
+    target_window = getattr(config, "target_window", "block")
+
+    def _available_bar_offset(h: int) -> int:
+        if target_window == "end":
+            return int(h)
+        return int(h) + target_block_len - 1
 
     dataset = CrossSectionPanelDataset(
         data_prefix=prefix,
@@ -460,10 +532,10 @@ def export_anomaly_scores(
                 condition_gain = au - ac  # signed: >0 condition helped, <0 condition hurt
                 explained = (condition_gain / au) if au > 1e-10 else 0.0
 
-                # Temporal visibility (P0-2)
-                # Target block spans [t+h, t+h+target_block_len) in bars.
-                # Score available only after the last target bar arrives.
-                target_end_bar_offset = int(h) + target_block_len - 1
+                # Temporal visibility (P0-2), target_window-aware (P0 fix):
+                #   "block": target = [t+h, t+h+L)   → available after bar t+h+L-1
+                #   "end":   target = [t+h-L+1, t+h] → available after bar t+h
+                target_end_bar_offset = _available_bar_offset(int(h))
 
                 all_rows.append({
                     "symbol": symbol,
@@ -493,6 +565,60 @@ def export_anomaly_scores(
     df.to_parquet(out_path, index=False)
     print(f"Wrote {len(df)} rows to {out_path}")
 
+    # P0 fix: lineage metadata for OOS verifiability. Records the checkpoint
+    # identity, model configuration, and sampling configuration so that the
+    # out-of-sample property of any export can be audited automatically.
+    # NOTE: the checkpoint's TRAINING data cutoff is not stored in the
+    # checkpoint itself — it must be cross-checked against the training
+    # run's config/logs before claiming OOS validity.
+    metadata = {
+        "export_version": "2.1",
+        "checkpoint": str(checkpoint),
+        "data_prefix": str(prefix),
+        "date_range": {"start": int(start), "end": int(end)},
+        "decision_times": [int(t) for t in decision_times],
+        "model_config": {
+            "hidden_size": int(config.hidden_size),
+            "horizons": [int(h) for h in config.horizons],
+            "target_block_len": target_block_len,
+            "target_window": target_window,
+            "market_condition": str(getattr(config, "market_condition", "loo_mean")),
+            "condition_predictor": str(getattr(config, "condition_predictor", "factor")),
+            "target_mode": str(getattr(config, "target_mode", "single")),
+            "use_peer_context": bool(getattr(config, "use_peer_context", False)),
+            "target_stats_initialized": bool(model.target_stats_initialized),
+        },
+        "sampling_config": {
+            "max_symbols": max_symbols_arg,
+            "min_symbols": int(min_symbols),
+            "seed": int(seed),
+            "span_ratio": float(span_ratio),
+            "score_all": bool(score_all),
+            "lookback": int(lookback),
+            "lookahead": int(lookahead),
+        },
+        "semantics": {
+            "a_u": "unconditional squared error ||u - u_hat_U||^2 / D",
+            "a_c": "conditional squared error ||u - u_hat_C||^2 / D (residual)",
+            "condition_gain": "a_u - a_c (signed; >0 condition helped)",
+            "condition_magnitude": "||u_hat_C - u_hat_U||^2 / D",
+            "condition_alignment": "cos(e_U, d) in [-1, 1]",
+            "explained": "(a_u - a_c) / max(a_u, eps), signed",
+            "available_bar_offset": (
+                "h + target_block_len - 1 (target_window='block') or "
+                "h (target_window='end'); bars after prediction before score is visible"
+            ),
+        },
+        "oos_caveat": (
+            "Checkpoint training cutoff is NOT recorded here. Verify against "
+            "the training run config before claiming out-of-sample validity."
+        ),
+    }
+    meta_path = out_path.with_suffix(".metadata.json")
+    with open(meta_path, "w") as f:
+        json.dump(metadata, f, indent=2, default=str)
+    print(f"Wrote lineage metadata to {meta_path}")
+
     print("\n=== Summary ===")
     print(f"Total rows: {len(df)}")
     print(f"Unique symbols: {df['symbol'].nunique() if len(df) else 0}")
@@ -500,7 +626,7 @@ def export_anomaly_scores(
     for h in config.horizons:
         h_df = df[df["horizon"] == h]
         if len(h_df):
-            print(f"\nHorizon {h} (target_block_len={target_block_len}, available at +{int(h)+target_block_len-1} bars):")
+            print(f"\nHorizon {h} (target_window={target_window}, available at +{_available_bar_offset(int(h))} bars):")
             print(f"  A^U:  mean={h_df['a_u'].mean():.4f}  median={h_df['a_u'].median():.4f}  p99={h_df['a_u'].quantile(0.99):.4f}")
             print(f"  A^C:  mean={h_df['a_c'].mean():.4f}  median={h_df['a_c'].median():.4f}  p99={h_df['a_c'].quantile(0.99):.4f}")
             print(f"  Condition Gain: mean={h_df['condition_gain'].mean():.4f}  p01={h_df['condition_gain'].quantile(0.01):.4f}  p99={h_df['condition_gain'].quantile(0.99):.4f}")

@@ -5,7 +5,7 @@ All anomaly scores are computed post-hoc from trained checkpoints via read-only
 inference, so the training path is completely untouched.
 
 Modules:
-    taxonomy       — anomaly classification system (8 types)
+    taxonomy       — anomaly classification system (9 types)
     data_quality   — data anomaly detection (must stay separate from JEPA scores)
     execution      — execution anomaly detection (own fills vs expected)
     statistical    — statistical baselines (rolling MAD, Mahalanobis, etc.)

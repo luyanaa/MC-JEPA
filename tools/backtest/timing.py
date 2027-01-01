@@ -158,10 +158,19 @@ class TimingStateMachine:
     a_u_gate_min_weight: float = 0.2  # minimum weight when A^U is very low
 
     # Market condition reliability thresholds (F6)
-    # Trailing daily 'explained' below this → model miscalibration stress
-    reliability_negative_threshold: float = 0.0   # negative → stress
-    reliability_low_threshold: float = 0.02        # very low → mild stress
+    # P1 fix: explained/fail_rate is a market COHERENCE indicator (common-factor
+    # dominance), NOT a stress indicator. Evidence (jepa_state_experiment):
+    #   r(|market_return|, h240_fail_rate) = -0.277
+    #   r(h240_a_u_mean, h240_fail_rate) = -0.616
+    #   systemic moves (924 rally) → fail_rate collapses (high coherence)
+    # So HIGH explained = systemic/common-factor regime; LOW/negative explained
+    # = idiosyncratic divergence. Used in the 2×2 shock gate below.
+    reliability_negative_threshold: float = 0.0   # negative → model degradation flag
+    reliability_low_threshold: float = 0.02        # very low → idiosyncratic regime
     reliability_lookback_days: int = 20
+    # Coherence 2×2 gate thresholds (bounded ratio-of-means explained)
+    coherence_systemic_threshold: float = 0.02  # coherence above this + high A^U → systemic
+    coherence_full_threshold: float = 0.10      # coherence at this → full systemic stress
 
     # Volume dry-up threshold
     volume_dry_up_threshold: float = 0.5  # volume < 50% of normal
@@ -236,15 +245,23 @@ class TimingStateMachine:
         gate_weight = self._compute_a_u_gate_weight(signals.a_u_percentile)
         score += self.weight_anomaly * min(1.0, anomaly_score) * gate_weight
 
-        # 3. Market condition reliability component (0 - weight_condition_reliability) (F6)
-        #    Sustained negative/low trailing 'explained' → model miscalibration
-        reliability = signals.market_condition_reliability
-        if reliability < self.reliability_negative_threshold:
-            # Negative reliability: how negative maps to stress
-            rel_score = min(1.0, abs(reliability) / 0.05)  # -0.05 → full stress
-        elif reliability < self.reliability_low_threshold:
-            rel_score = 0.5 * (1.0 - reliability / self.reliability_low_threshold)
+        # 3. Coherence gate (P1 fix — 2×2 shock structure)
+        #    OLD (wrong direction): negative 'explained' → stress. This treated
+        #    idiosyncratic divergence as market stress, contradicting evidence.
+        #    NEW: coherence (bounded explained) GATES whether elevated A^U is a
+        #    SYSTEMIC shock (market stress → reduce exposure) or IDIOSYNCRATIC
+        #    divergence (stock-level risk → no market-timing response).
+        #      high A^U + high coherence → systemic   → stress contribution
+        #      high A^U + low/neg coherence → idiosyncratic → NO market stress
+        #    See classify_shock_type() for the full 2×2 label.
+        coherence = float(np.clip(signals.market_condition_reliability, -1.0, 1.0))
+        a_u_high = signals.a_u_percentile >= self.a_u_gate_high
+        if a_u_high and coherence > self.coherence_systemic_threshold:
+            # Systemic shock: common factor dominates → market-level stress
+            rel_score = min(1.0, coherence / self.coherence_full_threshold)
         else:
+            # Idiosyncratic divergence or normal: no market-timing stress.
+            # (Stock-level risk is handled by classify_shock_type, not here.)
             rel_score = 0.0
         score += self.weight_condition_reliability * rel_score
 
@@ -296,6 +313,62 @@ class TimingStateMachine:
         exposure = self.get_exposure(state)
         return state, exposure, score
 
+    def classify_shock_type(self, signals: TimingSignals) -> str:
+        """2×2 shock classification (P1 fix — coherence reinterpretation).
+
+        Distinguishes SYSTEMIC shocks from IDIOSYNCRATIC divergence using
+        the A^U level (surprise) × coherence (common-factor dominance) 2×2:
+
+          a_u_percentile low                    → "normal"
+          a_u high + coherence >= systemic_thr  → "systemic"
+                (common factor explains the move; market-wide shock.
+                 Response: reduce TOTAL portfolio exposure.)
+          a_u high + 0 <= coherence < systemic  → "idiosyncratic"
+                (stock-specific moves dominate; market condition weak.
+                 Response: tighten STOCK-LEVEL risk controls / neutralize,
+                 not market timing.)
+          a_u high + coherence < 0              → "model_degradation"
+                (condition actively hurts; model uncertainty flag.
+                 Response: distrust condition-based signals.)
+
+        Returns one of: "normal", "systemic", "idiosyncratic",
+        "model_degradation".
+        """
+        coherence = float(np.clip(signals.market_condition_reliability, -1.0, 1.0))
+        a_u_high = signals.a_u_percentile >= self.a_u_gate_high
+
+        if not a_u_high:
+            return "normal"
+        if coherence < self.reliability_negative_threshold:
+            return "model_degradation"
+        if coherence >= self.coherence_systemic_threshold:
+            return "systemic"
+        return "idiosyncratic"
+
+
+def _effective_date_series(scores: pd.DataFrame) -> tuple[pd.Series, str]:
+    """Return the effective time-axis for anomaly scores.
+
+    P0-2 compliance: scores must be aligned by when they become AVAILABLE,
+    not by when the prediction was initiated. If an ``available_date``
+    column exists it is used; otherwise we fall back to ``date`` and the
+    caller is warned via the returned column name.
+
+    Returns:
+        (dates_as_timestamp, column_name_used)
+    """
+    if "available_date" in scores.columns:
+        col = "available_date"
+        s = scores[col]
+        if not np.issubdtype(s.dtype, np.datetime64):
+            s = pd.to_datetime(s.astype(str), format="%Y%m%d", errors="coerce")
+        return pd.to_datetime(s), col
+    # Fallback: prediction date (NOT causally safe for h>1 — caller beware)
+    s = scores["date"]
+    if np.issubdtype(s.dtype, np.datetime64):
+        return pd.to_datetime(s), "date"
+    return pd.to_datetime(s.astype(str), format="%Y%m%d", errors="coerce"), "date"
+
 
 def compute_timing_signals_from_data(
     date: pd.Timestamp,
@@ -310,33 +383,34 @@ def compute_timing_signals_from_data(
 ) -> TimingSignals:
     """Compute timing signals from raw market data and anomaly scores.
 
-    Encoded from analysis findings:
-      F3: Computes a_u_percentile from historical daily market A^U means.
-      F4: Uses the specified horizon for horizon-dependent processing.
-      F6: Computes market_condition_reliability as trailing daily mean of
-          'explained' from anomaly scores.
+    P0 fixes applied:
+      - Time axis: uses ``available_date`` when present (P0-2). All
+        filtering is causal: only rows with available_date <= date are used.
+      - Anomaly threshold: computed from TRAILING data only (expanding
+        window up to `date`), never from the full table (no look-ahead).
+      - Reliability lookback: Timestamp arithmetic, not YYYYMMDD int
+        subtraction (which previously subtracted ~20 *years*).
 
     Args:
-        date: current date.
+        date: current date (decision date).
         market_returns: daily market returns (equal-weight or index).
-        anomaly_scores: DataFrame with [date, a_u, explained] columns from
-            export_anomaly_scores.py output. If provided, computes A^U
-            percentile and market condition reliability.
+        anomaly_scores: DataFrame from export_anomaly_scores.py. Must
+            contain [date, a_u, explained]; ideally also [available_date]
+            (added by jepa_market_features.add_available_dates).
         predicted_vol: JEPA-predicted market volatility.
         volume_data: daily market volume.
         lookback_days: trailing window for realized vol.
         anomaly_lookback_days: trailing window for anomaly percentile.
-        reliability_lookback_days: trailing window for condition reliability (F6).
-        horizon: evaluation horizon (1, 60, or 240) for horizon-dependent
-            thresholds (F4).
+        reliability_lookback_days: trailing window for condition reliability.
+        horizon: evaluation horizon (1, 60, or 240).
 
     Returns:
         TimingSignals for the given date.
     """
     signals = TimingSignals(date=date, horizon=horizon)
-    date_int = _date_to_int(date)
+    date = pd.Timestamp(date)
 
-    # Realized volatility (trailing lookback_days)
+    # Realized volatility (trailing lookback_days) — causal by construction
     trailing = market_returns.loc[:date].tail(lookback_days)
     if len(trailing) > 5:
         signals.realized_vol = float(trailing.std() * np.sqrt(238))
@@ -350,42 +424,50 @@ def compute_timing_signals_from_data(
 
     # === Anomaly signals from JEPA scores ===
     if anomaly_scores is not None and len(anomaly_scores) > 0:
-        # Filter to the specified horizon if horizon column exists
-        if "horizon" in anomaly_scores.columns:
-            anomaly_scores = anomaly_scores[anomaly_scores["horizon"] == horizon]
+        scores = anomaly_scores
+        if "horizon" in scores.columns:
+            scores = scores[scores["horizon"] == horizon]
 
-        today_anomaly = anomaly_scores[anomaly_scores["date"] == date_int]
+        eff_dates, date_col_used = _effective_date_series(scores)
+        scores = scores.copy()
+        scores["_eff_date"] = eff_dates
 
-        if len(today_anomaly) > 0:
-            signals.market_anomaly_mean = float(today_anomaly["a_u"].mean())
-            signals.n_total_stocks = len(today_anomaly)
-            threshold = anomaly_scores["a_u"].quantile(0.95)
-            signals.n_anomaly_stocks = int((today_anomaly["a_u"] > threshold).sum())
+        # CAUSAL filter: only scores available on or before `date`.
+        # If date_col_used == "date" (no available_date), this is NOT
+        # causally safe for h>1 — documented limitation.
+        causal = scores[scores["_eff_date"] <= date]
+        today = scores[scores["_eff_date"] == date]
 
-        # F3: A^U percentile — where today's market A^U sits in history
-        trailing_anomaly = anomaly_scores[
-            anomaly_scores["date"] <= date_int
-        ]
-        if len(trailing_anomaly) > 0:
-            daily_a_u_means = trailing_anomaly.groupby("date")["a_u"].mean()
-            if len(daily_a_u_means) > 10:
+        if len(today) > 0:
+            signals.market_anomaly_mean = float(today["a_u"].mean())
+            signals.n_total_stocks = len(today)
+            # P0 fix: threshold from TRAILING data only (causal expanding
+            # window), never from the full table.
+            if len(causal) > 100:
+                threshold = causal["a_u"].quantile(0.95)
+                signals.n_anomaly_stocks = int((today["a_u"] > threshold).sum())
+
+        # F3: A^U percentile — trailing daily means up to `date` (causal)
+        if len(causal) > 0:
+            daily_a_u_means = causal.groupby("_eff_date")["a_u"].mean().sort_index()
+            daily_a_u_means = daily_a_u_means.tail(anomaly_lookback_days)
+            if len(daily_a_u_means) > 10 and signals.market_anomaly_mean > 0:
                 signals.market_anomaly_percentile = float(
                     (daily_a_u_means < signals.market_anomaly_mean).mean()
                 )
-                # F3: a_u_percentile is the same concept — where today's A^U
-                # sits in the historical distribution of daily market A^U means
                 signals.a_u_percentile = signals.market_anomaly_percentile
 
-        # F6: Market condition reliability — trailing daily mean of 'explained'
-        if "explained" in anomaly_scores.columns:
-            trailing_explained = anomaly_scores[
-                (anomaly_scores["date"] <= date_int)
-                & (anomaly_scores["date"] > date_int - 10000 * reliability_lookback_days)
-            ]
+        # F6: Market condition reliability — trailing daily mean of 'explained'.
+        # P0 fix: Timestamp-based lookback (was YYYYMMDD int subtraction,
+        # which subtracted ~20 *years* instead of 20 days).
+        if "explained" in scores.columns and len(causal) > 0:
+            lookback_start = date - pd.Timedelta(days=reliability_lookback_days * 2)
+            trailing_explained = causal[causal["_eff_date"] >= lookback_start]
             if len(trailing_explained) > 0:
-                daily_explained = trailing_explained.groupby("date")["explained"].mean()
-                # Use trailing window
-                daily_explained = daily_explained.tail(reliability_lookback_days)
+                daily_explained = (
+                    trailing_explained.groupby("_eff_date")["explained"]
+                    .mean().sort_index().tail(reliability_lookback_days)
+                )
                 if len(daily_explained) > 0:
                     signals.market_condition_reliability = float(daily_explained.mean())
 
@@ -398,6 +480,29 @@ def compute_timing_signals_from_data(
                 signals.volume_ratio = float(today_vol / trailing_vol.mean())
 
     return signals
+
+
+def compute_ratio_of_means_explained(scores: pd.DataFrame) -> float:
+    """Bounded ratio-of-means explained: 1 - mean(a_c) / mean(a_u).
+
+    P1 fix: the single-sample explained = (a_u - a_c)/a_u produces extreme
+    negative values when a_u is tiny, severely dragging daily means. The
+    ratio-of-means is robust to this because it aggregates before dividing.
+
+    Prefer this (or bounded condition_alignment) over mean(single-sample
+    explained) when aggregating to daily market-level coherence signals.
+
+    Args:
+        scores: DataFrame with [a_u, a_c] columns (one row per stock).
+
+    Returns:
+        Ratio-of-means explained, bounded to [-1, 1] for safety.
+    """
+    a_u_mean = float(scores["a_u"].mean())
+    a_c_mean = float(scores["a_c"].mean())
+    if a_u_mean <= 1e-10:
+        return 0.0
+    return float(np.clip(1.0 - a_c_mean / a_u_mean, -1.0, 1.0))
 
 
 def _date_to_int(date: pd.Timestamp) -> int:

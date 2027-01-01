@@ -308,19 +308,40 @@ def compute_anomaly_dataframe(
     bars_df: pd.DataFrame,
     embeddings: np.ndarray | None = None,
     embedding_dates: np.ndarray | None = None,
+    embedding_symbols: np.ndarray | None = None,
     data_quality_df: pd.DataFrame | None = None,
+    market_returns: pd.DataFrame | None = None,
+    sector_returns_df: pd.DataFrame | None = None,
     volume_window: int = 240,
     vol_window: int = 60,
 ) -> pd.DataFrame:
     """Batch-compute anomaly vectors for a panel of stocks over time.
 
+    P1 fixes (interface gaps from code audit):
+      1. emb_lookup is keyed by (symbol, timestamp) — the old timestamp-only
+         key let different stocks at the same timestamp overwrite each other.
+         Requires ``embedding_symbols`` aligned with ``embeddings``.
+      2. emb_ref is a PER-SYMBOL trailing window — the old code sliced the
+         GLOBAL embeddings array by a single stock's local index i, mixing
+         other stocks' embeddings into the reference.
+      3. v2 fields (condition_magnitude, condition_alignment) are passed
+         through from jepa_scores_df, and market_return / sector_returns
+         context is wired in so correlation_break and sector_surprise are
+         no longer identically zero.
+
     Args:
         jepa_scores_df: output of export_anomaly_scores.py with columns
-            [symbol, date, time, horizon, a_u, a_c].
+            [symbol, date, time, horizon, a_u, a_c, condition_magnitude,
+            condition_alignment, ...].
         bars_df: raw 1-min bars with [symbol, date_int, time_int, open, high, low, close, volume].
         embeddings: [N, D] array of z_i embeddings.
-        embedding_dates: [N] array of (date_int * 1000000 + time_int) for each embedding.
-        data_quality_df: output of data_quality assessment with [symbol, date_int, overall_score].
+        embedding_dates: [N] array of (date_int * 1000000 + time_int).
+        embedding_symbols: [N] array of symbol strings aligned with embeddings.
+            REQUIRED when embeddings is provided (fix 1).
+        data_quality_df: data_quality assessment with [symbol, date_int, overall_score].
+        market_returns: DataFrame with [date_int, time_int, market_return] for
+            correlation_break context.
+        sector_returns_df: DataFrame with [symbol, date_int, time_int, sector_return].
         volume_window, vol_window: rolling window sizes.
 
     Returns:
@@ -328,11 +349,24 @@ def compute_anomaly_dataframe(
     """
     rows = []
 
-    # Build embedding lookup
-    emb_lookup = {}
+    # Build embedding lookup keyed by (symbol, timestamp) — P1 fix 1.
+    # Also build per-symbol embedding lists for correct trailing reference — fix 2.
+    emb_lookup: dict[tuple[str, int], np.ndarray] = {}
+    emb_by_symbol: dict[str, list[tuple[int, np.ndarray]]] = {}
     if embeddings is not None and embedding_dates is not None:
+        if embedding_symbols is None:
+            raise ValueError(
+                "embedding_symbols is required when embeddings is provided "
+                "(timestamp-only keys collide across stocks)."
+            )
         for i, dt in enumerate(embedding_dates):
-            emb_lookup[int(dt)] = embeddings[i]
+            sym = str(embedding_symbols[i])
+            key = (sym, int(dt))
+            emb_lookup[key] = embeddings[i]
+            emb_by_symbol.setdefault(sym, []).append((int(dt), embeddings[i]))
+        # Sort each symbol's embeddings by timestamp for trailing windows
+        for sym in emb_by_symbol:
+            emb_by_symbol[sym].sort(key=lambda x: x[0])
 
     # Build data quality lookup
     dq_lookup = {}
@@ -340,14 +374,30 @@ def compute_anomaly_dataframe(
         for row in data_quality_df.itertuples():
             dq_lookup[(row.symbol, row.date_int)] = row.overall_score
 
+    # Build market return lookup: (date_int, time_int) -> market_return
+    market_ret_lookup: dict[tuple[int, int], float] = {}
+    if market_returns is not None:
+        for row in market_returns.itertuples():
+            market_ret_lookup[(int(row.date_int), int(row.time_int))] = float(row.market_return)
+
+    # Build sector return lookup: (symbol, date_int, time_int) -> sector_return
+    sector_ret_lookup: dict[tuple[str, int, int], float] = {}
+    if sector_returns_df is not None:
+        for row in sector_returns_df.itertuples():
+            sector_ret_lookup[(str(row.symbol), int(row.date_int), int(row.time_int))] = float(row.sector_return)
+
     # Group bars by symbol for efficient rolling computation
     for symbol, symbol_bars in bars_df.groupby("symbol"):
+        symbol = str(symbol)
         symbol_bars = symbol_bars.sort_values(["date_int", "time_int"]).reset_index(drop=True)
         returns = symbol_bars["close"].pct_change().fillna(0).to_numpy()
         volumes = symbol_bars["volume"].to_numpy(dtype=float)
         closes = symbol_bars["close"].to_numpy(dtype=float)
         timestamps = (symbol_bars["date_int"].to_numpy() * 1_000_000
                        + symbol_bars["time_int"].to_numpy())
+
+        # Per-symbol embedding history (P1 fix 2) — list of (ts, emb) sorted by ts
+        sym_emb_history = emb_by_symbol.get(symbol, [])
 
         # Get JEPA scores for this symbol
         symbol_jepa = jepa_scores_df[jepa_scores_df["symbol"] == symbol]
@@ -361,31 +411,45 @@ def compute_anomaly_dataframe(
             hour = time_int // 10000
             session = "morning" if hour < 12 else "afternoon"
 
-            # Look up JEPA scores (use the finest horizon available)
+            # Look up JEPA scores (use the finest horizon available),
+            # including v2 condition decomposition fields (P1 fix 3).
             a_u, a_c = 0.0, 0.0
+            cond_mag, cond_align = 0.0, 0.0
             if len(symbol_jepa) > 0:
-                # Match by timestamp
                 ts_jepa = symbol_jepa[
                     (symbol_jepa["date"] * 1_000_000 + symbol_jepa["time"]) == ts
                 ]
                 if len(ts_jepa) > 0:
-                    # Use the shortest horizon (most responsive)
                     best = ts_jepa.loc[ts_jepa["horizon"].idxmin()]
                     a_u = float(best["a_u"])
                     a_c = float(best["a_c"])
+                    cond_mag = float(best.get("condition_magnitude", 0.0))
+                    cond_align = float(best.get("condition_alignment", 0.0))
 
-            # Look up embedding
-            emb = emb_lookup.get(ts)
+            # Look up embedding by (symbol, timestamp) — P1 fix 1
+            emb = emb_lookup.get((symbol, ts))
             emb_ref = None
-            if emb is not None and embeddings is not None:
-                # Use trailing embeddings as reference (simplified; production
-                # should use a proper trailing window per symbol)
-                emb_ref = embeddings[max(0, i - 500):i] if i > 50 else embeddings[:max(1, i)]
+            if emb is not None and sym_emb_history:
+                # P1 fix 2: trailing reference from THIS symbol's own history
+                # (bars strictly before ts), not a global-array slice.
+                prior = [e for (t, e) in sym_emb_history if t < ts]
+                if len(prior) > 50:
+                    emb_ref = np.stack(prior[-500:])
+                elif len(prior) > 1:
+                    emb_ref = np.stack(prior)
 
             # Look up data quality
             dq_score = dq_lookup.get((symbol, date_int), 0.0)
 
-            # Compute trailing window slices
+            # Market / sector context (P1 fix 3) — was never wired in,
+            # leaving correlation_break and sector_surprise identically zero.
+            market_ret = market_ret_lookup.get((date_int, time_int), 0.0)
+            sector_ret = sector_ret_lookup.get((symbol, date_int, time_int))
+            sector_ret_arr = np.array([sector_ret]) if sector_ret is not None else None
+
+            # Compute trailing window slices (include current bar; the robust
+            # z-score of the last element is computed against the rolling
+            # window — median/MAD are robust to single-point inclusion).
             lo = max(0, i - volume_window)
             window_returns = returns[lo:i + 1]
             window_volumes = volumes[lo:i + 1]
@@ -393,11 +457,15 @@ def compute_anomaly_dataframe(
             vec = compute_anomaly_vector(
                 jepa_a_u=a_u,
                 jepa_a_c=a_c,
+                jepa_condition_magnitude=cond_mag,
+                jepa_condition_alignment=cond_align,
                 returns=window_returns,
                 volumes=window_volumes,
                 closes=closes[lo:i + 1],
                 embedding=emb,
                 embedding_reference=emb_ref,
+                market_return=market_ret,
+                sector_returns=sector_ret_arr,
                 data_quality_score=dq_score,
                 symbol=symbol,
                 timestamp=ts,

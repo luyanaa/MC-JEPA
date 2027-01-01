@@ -23,7 +23,7 @@ from enum import Enum
 
 
 class AnomalyType(Enum):
-    """The eight anomaly types in the classification system."""
+    """The nine anomaly types in the classification system."""
 
     # Group A: market microstructure (JEPA-detectable)
     PRICE = "price"           # extreme returns, gaps — news, information repricing

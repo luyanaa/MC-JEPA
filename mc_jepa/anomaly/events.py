@@ -221,6 +221,15 @@ def cluster_events(
     The same shock often produces tens of consecutive anomalous minutes.
     These must be merged into one event cluster to avoid overcounting.
 
+    P0 fix (cluster_gap_bars was completely ineffective): the old loop
+    closed the cluster on the FIRST non-anomaly bar, so the gap between
+    consecutive anomaly bars could never exceed 1 and cluster_gap_bars=10
+    was dead code. The new implementation first extracts ALL anomaly bar
+    indices, then splits them into clusters where consecutive anomaly bars
+    are at most ``cluster_gap_bars`` apart (positional bar count) and the
+    total cluster span is at most ``cluster_max_duration_bars``. Normal
+    bars interspersed between anomaly bars no longer fragment a cluster.
+
     Args:
         df: output of detect_point_anomalies().
         config: clustering configuration.
@@ -244,9 +253,9 @@ def cluster_events(
         group = group.sort_values(["date_int", "time_int"]).reset_index(drop=True)
 
         # Combine all anomaly flags
-        group["_any_anomaly"] = group[anomaly_cols].any(axis=1)
+        any_anom = group[anomaly_cols].any(axis=1)
 
-        # Determine primary anomaly type per bar
+        # Determine primary anomaly type per bar (vectorized)
         def primary_type(row) -> EventType | None:
             if row["is_price_jump"]:
                 return EventType.PRICE_JUMP
@@ -258,63 +267,32 @@ def cluster_events(
                 return EventType.LIQUIDITY_SHOCK
             return None
 
-        group["_primary_type"] = group.apply(primary_type, axis=1)
+        primary_types = group.apply(primary_type, axis=1)
 
-        # Find clusters
-        in_cluster = False
-        cluster_start = 0
-        cluster_bars: list[int] = []
-        cluster_types: list[EventType] = []
+        # P0 fix: extract ALL anomaly bar indices first, then split by gap.
+        anom_indices = np.flatnonzero(any_anom.to_numpy())
+        if len(anom_indices) == 0:
+            continue
 
-        for i in range(len(group)):
-            row = group.iloc[i]
-            is_anom = row["_any_anomaly"]
-            ts = int(row["date_int"]) * 1_000_000 + int(row["time_int"])
-
-            if is_anom:
-                if not in_cluster:
-                    # Start new cluster
-                    in_cluster = True
-                    cluster_start = i
-                    cluster_bars = [i]
-                    cluster_types = [row["_primary_type"]]
-                else:
-                    # Check gap
-                    prev_ts = int(group.iloc[cluster_bars[-1]]["date_int"]) * 1_000_000 + int(
-                        group.iloc[cluster_bars[-1]]["time_int"]
-                    )
-                    gap = i - cluster_bars[-1]
-                    duration = i - cluster_start
-
-                    if gap <= config.cluster_gap_bars and duration <= config.cluster_max_duration_bars:
-                        cluster_bars.append(i)
-                        cluster_types.append(row["_primary_type"])
-                    else:
-                        # Close current cluster, start new one
-                        events.append(_finalize_cluster(
-                            group, cluster_bars, cluster_types, symbol,
-                            event_counter, config,
-                        ))
-                        event_counter += 1
-                        cluster_start = i
-                        cluster_bars = [i]
-                        cluster_types = [row["_primary_type"]]
+        # Split into clusters: consecutive anomaly bars at most
+        # cluster_gap_bars apart, total span at most cluster_max_duration_bars.
+        clusters: list[list[int]] = []
+        current = [int(anom_indices[0])]
+        for idx in anom_indices[1:]:
+            idx = int(idx)
+            gap = idx - current[-1]
+            duration = idx - current[0]
+            if gap <= config.cluster_gap_bars and duration <= config.cluster_max_duration_bars:
+                current.append(idx)
             else:
-                if in_cluster:
-                    # Close cluster
-                    events.append(_finalize_cluster(
-                        group, cluster_bars, cluster_types, symbol,
-                        event_counter, config,
-                    ))
-                    event_counter += 1
-                    in_cluster = False
-                    cluster_bars = []
-                    cluster_types = []
+                clusters.append(current)
+                current = [idx]
+        clusters.append(current)
 
-        # Close final cluster
-        if in_cluster and cluster_bars:
+        for bar_indices in clusters:
+            types = [primary_types.iloc[i] for i in bar_indices]
             events.append(_finalize_cluster(
-                group, cluster_bars, cluster_types, symbol,
+                group, bar_indices, types, symbol,
                 event_counter, config,
             ))
             event_counter += 1
@@ -414,6 +392,23 @@ def label_event_paths(
             event.path_label = EventPath.UNRESOLVED
             continue
 
+        # P0 fix (Bug 3b): compute the initial move amplitude for
+        # normalizing path-classification thresholds. The config thresholds
+        # (continuation/reversal/recovery) are RATIOS relative to the initial
+        # move, but the old code compared them against ABSOLUTE returns —
+        # requiring >30% absolute gain in 240min for CONTINUATION, which
+        # almost never triggers under A-share daily limits and pushed nearly
+        # all events into UNRESOLVED.
+        pre_idx = max(0, peak_idx - 20)
+        pre_price = float(symbol_bars.iloc[pre_idx]["close"])
+        if pre_price > 0:
+            initial_move = abs(peak_price - pre_price) / pre_price
+        else:
+            initial_move = 0.0
+        initial_move = max(initial_move, 1e-3)  # floor to avoid division blowup
+        event.metadata["initial_move"] = float(initial_move)
+        event.metadata["pre_price"] = pre_price
+
         # Compute forward returns at each horizon
         for h in config.label_horizons:
             future_idx = peak_idx + h
@@ -451,7 +446,34 @@ def label_event_paths(
 
 
 def _classify_path(event: Event, config: EventClusterConfig) -> EventPath:
-    """Classify the post-event path into one of the 5 categories."""
+    """Classify the post-event path into one of the 5 categories.
+
+    P0 fix (Bug 3b — threshold unit error): all thresholds are RATIOS
+    relative to the initial move amplitude. The old code compared them
+    against ABSOLUTE direction-adjusted returns (e.g. requiring final_ret
+    > 0.3 = +30% in 240 minutes for CONTINUATION), which is unreachable
+    under A-share daily price limits and pushed nearly all events into
+    UNRESOLVED.
+
+    Normalized ratio r = final_ret / initial_move, where final_ret is
+    direction-adjusted (positive = same direction as the initial event):
+      r > 0            move extended beyond the peak in the event direction
+      r = 0            price unchanged from peak
+      r = -1           price fully back at the pre-event level
+      r < -1           price crossed to the opposite side of pre-event level
+
+    Classification (all 5 labels reachable at normal A-share 1-5% moves):
+      CONTINUATION  r > continuation_threshold (0.3) with immediate
+                    follow-through (r5 > 0)
+      REPRICING     0 < r <= continuation_threshold — held near the peak,
+                    new equilibrium at a moderately different level
+      RECOVERY      -1 < r <= -recovery_threshold (-0.5) — gave back at
+                    least half the initial move, reverting toward pre-event
+      REVERSAL      r <= -1 — crossed the pre-event level to the opposite
+                    side (overreaction followed by opposite move)
+      UNRESOLVED    -recovery_threshold < r <= 0 (indecisive give-back)
+                    or no forward data
+    """
     r5 = event.forward_return_5m
     r30 = event.forward_return_30m
     r60 = event.forward_return_60m
@@ -460,25 +482,31 @@ def _classify_path(event: Event, config: EventClusterConfig) -> EventPath:
     # Use the longest available horizon for classification
     final_ret = r240 if r240 != 0.0 else (r60 if r60 != 0.0 else r30)
 
-    if final_ret == 0.0:
+    initial_move = event.metadata.get("initial_move", 0.0)
+    if final_ret == 0.0 or initial_move <= 0.0:
         return EventPath.UNRESOLVED
 
-    # Continuation: price keeps moving in the same direction
-    if final_ret > config.continuation_threshold and r5 > 0:
+    r = final_ret / initial_move
+
+    # Continuation: extended beyond the peak in the event direction
+    if r > config.continuation_threshold and r5 > 0:
         return EventPath.CONTINUATION
 
-    # Reversal: price moves strongly in the opposite direction
-    if final_ret < -config.reversal_threshold:
+    # Reversal: crossed the pre-event level to the opposite side.
+    # r <= -1 means the give-back exceeds 100% of the initial move.
+    if r <= -1.0:
         return EventPath.REVERSAL
 
-    # Recovery: price reverts most of the initial move
-    if abs(final_ret) < config.recovery_threshold * 0.1 and event.max_adverse_excursion < -0.02:
+    # Recovery: gave back at least recovery_threshold of the initial move
+    # but did NOT cross the pre-event level.
+    if r <= -config.recovery_threshold:
         return EventPath.RECOVERY
 
-    # Repricing: price stabilizes at a new level (moderate persistent move)
-    if 0.02 < final_ret < config.continuation_threshold:
+    # Repricing: held near the peak — new equilibrium at a different level
+    if r > 0:
         return EventPath.REPRICING
 
+    # Indecisive: small give-back (-recovery_threshold < r <= 0)
     return EventPath.UNRESOLVED
 
 

@@ -29,6 +29,10 @@ from tools.backtest.timing import (
     TimingState,
     STATE_EXPOSURE,
 )
+from tools.backtest.jepa_market_features import (
+    add_available_dates,
+    load_trading_calendar,
+)
 
 # anomaly_results is at the workspace root (parent of MC-JEPA repo)
 ANOMALY_DIR = Path("/Users/yanlu/Documents/MC-JEPA/anomaly_results")
@@ -54,10 +58,22 @@ def load_anomaly_scores() -> dict[str, pd.DataFrame]:
 
 
 def derive_market_signals(df: pd.DataFrame, horizon: int = 240) -> pd.DataFrame:
-    """Derive daily market-level signals from anomaly scores for a specific horizon."""
+    """Derive daily market-level signals from anomaly scores for a specific horizon.
+
+    P0 fixes:
+      - Aggregates by AVAILABLE_DATE (P0-2), not prediction date. Scores are
+        aligned to the trading calendar via add_available_dates().
+      - fillna uses TRAILING means only (causal), never full-sample statistics.
+      - All percentile/rolling features are computed on the available_date
+        time axis in causal (expanding/trailing) order.
+    """
+    calendar = load_trading_calendar()
+    df = add_available_dates(df, calendar)
+
     h_df = df[df["horizon"] == horizon].copy()
 
-    daily = h_df.groupby("date").agg(
+    # Aggregate by AVAILABLE date (P0-2), not prediction date
+    daily = h_df.groupby("available_date").agg(
         a_u_mean=("a_u", "mean"),
         a_c_mean=("a_c", "mean"),
         explained_mean=("explained", "mean"),
@@ -66,9 +82,10 @@ def derive_market_signals(df: pd.DataFrame, horizon: int = 240) -> pd.DataFrame:
         n_stocks=("symbol", "nunique"),
     ).reset_index()
 
-    daily = daily.sort_values("date").reset_index(drop=True)
+    daily = daily.sort_values("available_date").reset_index(drop=True)
+    daily["date"] = daily["available_date"]  # downstream code expects "date"
 
-    # A^U percentile in trailing history
+    # A^U percentile in trailing history (causal expanding window)
     daily["a_u_pct"] = np.nan
     for i in range(len(daily)):
         hist = daily.loc[:i, "a_u_mean"]
@@ -79,33 +96,38 @@ def derive_market_signals(df: pd.DataFrame, horizon: int = 240) -> pd.DataFrame:
 
     daily["market_anomaly_percentile"] = daily["a_u_pct"]
 
-    # Condition reliability: trailing mean of daily explained
+    # Condition reliability: trailing mean of daily explained (causal)
     daily["reliability"] = (
         daily["explained_mean"].rolling(window=20, min_periods=5).mean()
     )
-    daily["reliability"] = daily["reliability"].fillna(daily["explained_mean"])
+    # P0 fix: fillna with trailing expanding mean (causal), not full-sample mean
+    expanding_mean = daily["explained_mean"].expanding(min_periods=1).mean()
+    daily["reliability"] = daily["reliability"].fillna(expanding_mean)
 
-    # Count anomaly stocks
+    # Count anomaly stocks (cross-sectional within available date)
     daily["n_anomaly_stocks"] = 0
     for i, row in daily.iterrows():
-        day_data = h_df[h_df["date"] == row["date"]]
+        day_data = h_df[h_df["available_date"] == row["available_date"]]
         if len(day_data) > 0:
             threshold = day_data["a_u"].quantile(0.95)
             daily.loc[i, "n_anomaly_stocks"] = int((day_data["a_u"] > threshold).sum())
 
-    # Volume ratio proxy
+    # Volume ratio proxy (causal trailing)
     daily["volume_ratio"] = (
         daily["u_norm_sq_mean"] / daily["u_norm_sq_mean"].rolling(20, min_periods=5).mean()
     )
     daily["volume_ratio"] = daily["volume_ratio"].fillna(1.0)
 
-    # Realized vol proxy
+    # Realized vol proxy (causal trailing std)
     daily["realized_vol"] = (
         daily["a_u_mean"].rolling(20, min_periods=5).std() * np.sqrt(238)
     )
-    daily["realized_vol"] = daily["realized_vol"].fillna(daily["realized_vol"].mean())
+    # P0 fix: fillna with trailing expanding std (causal), not full-sample mean
+    expanding_std = daily["a_u_mean"].expanding(min_periods=5).std() * np.sqrt(238)
+    daily["realized_vol"] = daily["realized_vol"].fillna(expanding_std)
+    daily["realized_vol"] = daily["realized_vol"].fillna(0.0)
 
-    # Vol percentile
+    # Vol percentile (causal expanding)
     daily["vol_percentile"] = np.nan
     for i in range(len(daily)):
         hist = daily.loc[:i, "realized_vol"].dropna()
@@ -114,7 +136,7 @@ def derive_market_signals(df: pd.DataFrame, horizon: int = 240) -> pd.DataFrame:
         else:
             daily.loc[i, "vol_percentile"] = 0.5
 
-    daily["date_ts"] = pd.to_datetime(daily["date"].astype(str), format="%Y%m%d")
+    daily["date_ts"] = pd.to_datetime(daily["available_date"])
 
     return daily
 
@@ -168,7 +190,12 @@ def run_timing_experiment(
     for _, row in daily_signals.iterrows():
         signals = TimingSignals(
             date=row["date_ts"],
-            predicted_vol=row["realized_vol"] * 0.8,
+            # P0 fix: NO fake predicted_vol. The old code used
+            # predicted_vol = realized_vol * 0.8, making vol_ratio a constant
+            # 1.25 → volatility module fired ELEVATED every single day.
+            # With predicted_vol=0.0 the machine falls back to the honest
+            # vol_percentile-based scoring path.
+            predicted_vol=0.0,
             realized_vol=row["realized_vol"],
             vol_percentile=row["vol_percentile"],
             market_anomaly_mean=row["a_u_mean"],

@@ -261,9 +261,14 @@ def part1_univariate(merged: pd.DataFrame) -> dict:
 # ============================================================
 
 def fit_hmm(df: pd.DataFrame, features: list[str], n_states: int) -> RegimeHMM:
-    """Fit an HMM on the given features (fit-period data only)."""
+    """Fit an HMM on the given features (fit-period data only).
+
+    stress_col is passed explicitly by NAME — never inferred from position —
+    so appending JEPA features after stress_composite cannot silently change
+    which column drives stress-state identification.
+    """
     hmm = RegimeHMM(n_states=n_states, random_state=RANDOM_STATE)
-    hmm.fit(df, features)
+    hmm.fit(df, features, stress_col="stress_composite")
     return hmm
 
 

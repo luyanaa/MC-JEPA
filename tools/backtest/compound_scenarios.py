@@ -284,7 +284,7 @@ def test2_hmm_state_semantics(intensity_df):
     for n_states in [3, 4, 5, 6]:
         print(f"\n  --- {n_states}-State HMM ---")
         hmm = RegimeHMM(n_states=n_states, random_state=42)
-        hmm.fit(intensity_df, hmm_features)
+        hmm.fit(intensity_df, hmm_features, stress_col="stress_composite")
 
         # Get state characteristics
         X = intensity_df[hmm_features].dropna().values

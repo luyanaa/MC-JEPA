@@ -499,6 +499,152 @@ class TestEvents:
 
 
 # ============================================================
+# P0 regression tests (bug fixes from code audit)
+# ============================================================
+
+class TestP0Regression:
+    """Regression tests for P0 bugs identified in the code audit."""
+
+    def test_cluster_gap_bars_merges_interspersed_normal_bars(self):
+        """P0 Bug 3a: cluster_gap_bars must merge anomaly bars separated by
+        a few normal bars (old code closed cluster on ANY normal bar)."""
+        from mc_jepa.anomaly.events import cluster_events, EventClusterConfig
+
+        # Build a minimal labeled df: anomaly at bars 0,1,2 then normal 3-7
+        # then anomaly at 8,9 — gap of 6 bars between anomaly bars 2 and 8.
+        # With cluster_gap_bars=10 these must merge into ONE cluster.
+        rows = []
+        for i in range(20):
+            is_anom = i in (0, 1, 2, 8, 9)
+            rows.append({
+                "symbol": "TEST",
+                "date_int": 20240101,
+                "time_int": 93000 + i * 100,
+                "close": 100.0 + i * 0.01,
+                "volume": 10000.0,
+                "is_price_jump": is_anom,
+                "is_volume_shock": False,
+                "is_volatility_burst": False,
+                "is_liquidity_shock": False,
+                "_return_robust_z": 5.0 if is_anom else 0.0,
+                "_direction": 1 if is_anom else 0,
+            })
+        df = pd.DataFrame(rows)
+
+        config = EventClusterConfig(cluster_gap_bars=10, cluster_max_duration_bars=60)
+        events = cluster_events(df, config)
+
+        # All 5 anomaly bars (0,1,2,8,9) span 9 bars <= gap 10 → ONE cluster
+        assert len(events) == 1, f"expected 1 cluster, got {len(events)}"
+        assert events[0].n_bars == 5
+
+        # With cluster_gap_bars=3, the gap of 6 between bar 2 and bar 8
+        # must SPLIT into two clusters.
+        config_tight = EventClusterConfig(cluster_gap_bars=3, cluster_max_duration_bars=60)
+        events_tight = cluster_events(df, config_tight)
+        assert len(events_tight) == 2, f"expected 2 clusters, got {len(events_tight)}"
+
+    def test_classify_path_covers_all_five_labels(self):
+        """P0 Bug 3b: path classification must cover all 5 labels at normal
+        A-share amplitudes (1-5% initial moves), not just UNRESOLVED."""
+        from mc_jepa.anomaly.events import (
+            Event, EventPath, EventType, EventClusterConfig, _classify_path,
+        )
+
+        config = EventClusterConfig()
+        initial_move = 0.03  # 3% initial move (normal A-share)
+
+        def make_event(final_ret, r5=0.001):
+            e = Event(
+                event_id="T_0", symbol="T", event_type=EventType.PRICE_JUMP,
+                start_timestamp=0, end_timestamp=0, peak_timestamp=0,
+                peak_score=5.0, direction=1,
+            )
+            e.metadata["initial_move"] = initial_move
+            e.forward_return_5m = r5
+            e.forward_return_30m = final_ret
+            e.forward_return_60m = final_ret
+            e.forward_return_240m = final_ret
+            return e
+
+        # CONTINUATION: r = final/initial > 0.3 → final > 0.009 (0.9%)
+        e = make_event(final_ret=0.015, r5=0.002)  # r = 0.5
+        assert _classify_path(e, config) == EventPath.CONTINUATION
+
+        # REPRICING: 0 < r <= 0.3 → 0 < final <= 0.009
+        e = make_event(final_ret=0.005)  # r ≈ 0.167
+        assert _classify_path(e, config) == EventPath.REPRICING
+
+        # RECOVERY: -1 < r <= -0.5 → -0.03 < final <= -0.015
+        e = make_event(final_ret=-0.020)  # r ≈ -0.67
+        assert _classify_path(e, config) == EventPath.RECOVERY
+
+        # REVERSAL: r <= -1 → final <= -0.03 (crossed pre-event level)
+        e = make_event(final_ret=-0.035)  # r ≈ -1.17
+        assert _classify_path(e, config) == EventPath.REVERSAL
+
+        # UNRESOLVED: -0.5 < r <= 0 (indecisive small give-back)
+        e = make_event(final_ret=-0.005)  # r ≈ -0.167
+        assert _classify_path(e, config) == EventPath.UNRESOLVED
+
+    def test_data_quality_limit_up_not_falsely_flagged(self):
+        """P0 fix: limit-sealed bars (O=H=L=C, vol>0) must NOT make a day
+        unusable. Hard violations still do."""
+        from mc_jepa.anomaly.data_quality import assess_data_quality
+
+        # Simulate a limit-up day: all bars sealed at the limit price
+        n = 240
+        limit_price = 11.0
+        df_limit = pd.DataFrame({
+            "open": [limit_price] * n,
+            "high": [limit_price] * n,
+            "low": [limit_price] * n,
+            "close": [limit_price] * n,
+            "volume": [50000.0] * n,
+        })
+        report = assess_data_quality(df_limit, symbol="TEST", date_int=20240101)
+        assert report.is_usable, "limit-sealed day must be usable (not a data error)"
+        # Soft warning may be present but must not block usability
+        assert report.flags.get("ohlc_consistency", 0.0) == 0.0  # no HARD violations
+
+        # Hard violation: high < low must still be caught
+        df_bad = pd.DataFrame({
+            "open": [10.0, 10.0],
+            "high": [10.0, 9.0],   # high < low on bar 1
+            "low": [10.0, 10.0],
+            "close": [10.0, 10.0],
+            "volume": [1000.0, 1000.0],
+        })
+        report_bad = assess_data_quality(df_bad, symbol="TEST", date_int=20240101,
+                                         expected_bars_per_day=2)
+        assert not report_bad.is_usable, "high<low must be a hard violation"
+        assert report_bad.flags.get("ohlc_consistency", 0.0) > 0.0
+
+    def test_data_quality_limit_price_exemption(self):
+        """P0 fix: limit_prices exempts limit-sealed bars from soft warning."""
+        from mc_jepa.anomaly.data_quality import assess_data_quality
+
+        n = 240
+        limit_price = 11.0
+        df_limit = pd.DataFrame({
+            "open": [limit_price] * n,
+            "high": [limit_price] * n,
+            "low": [limit_price] * n,
+            "close": [limit_price] * n,
+            "volume": [50000.0] * n,
+        })
+        # Without exemption: soft warning present
+        r1 = assess_data_quality(df_limit, symbol="T", date_int=20240101)
+        # With exemption: soft warning gone
+        r2 = assess_data_quality(df_limit, symbol="T", date_int=20240101,
+                                 limit_prices=(9.0, limit_price))
+        assert r2.flags.get("ohlc_all_equal_soft", 0.0) == 0.0, (
+            "limit-price exemption should clear the soft warning"
+        )
+        assert r2.is_usable
+
+
+# ============================================================
 # Isolation test: verify existing MC-JEPA code is untouched
 # ============================================================
 

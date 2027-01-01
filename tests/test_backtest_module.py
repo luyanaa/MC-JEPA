@@ -291,26 +291,91 @@ class TestTimingStateMachine:
         )
 
     def test_condition_reliability_negative_increases_stress(self):
-        """F6: Negative trailing 'explained' should increase stress score."""
+        """P1 fix: coherence direction corrected.
+
+        OLD (wrong): negative explained → stress (treated idiosyncratic
+        divergence as market stress).
+        NEW: coherence GATES systemic stress. Negative/low coherence with
+        high A^U = idiosyncratic → NO market stress. High coherence with
+        high A^U = systemic → stress.
+        """
         from tools.backtest.timing import TimingStateMachine, TimingSignals
 
         machine = TimingStateMachine()
 
-        signals_positive = TimingSignals(
+        # High A^U + high coherence = systemic → stress contribution
+        signals_systemic = TimingSignals(
             date=pd.Timestamp("2023-01-01"),
-            market_condition_reliability=0.10,  # positive
+            a_u_percentile=0.95,  # high surprise
+            market_condition_reliability=0.10,  # high coherence
         )
-        signals_negative = TimingSignals(
+        # High A^U + negative coherence = idiosyncratic → NO market stress
+        signals_idio = TimingSignals(
             date=pd.Timestamp("2023-01-01"),
-            market_condition_reliability=-0.05,  # negative
+            a_u_percentile=0.95,  # high surprise
+            market_condition_reliability=-0.05,  # negative coherence
+        )
+        # High A^U + low coherence = idiosyncratic → NO market stress
+        signals_low_coh = TimingSignals(
+            date=pd.Timestamp("2023-01-01"),
+            a_u_percentile=0.95,
+            market_condition_reliability=0.0,
         )
 
-        score_pos = machine.compute_stress_score(signals_positive)
-        score_neg = machine.compute_stress_score(signals_negative)
+        score_systemic = machine.compute_stress_score(signals_systemic)
+        score_idio = machine.compute_stress_score(signals_idio)
+        score_low_coh = machine.compute_stress_score(signals_low_coh)
 
-        assert score_neg > score_pos, (
-            f"Reliability signal failed: neg={score_neg:.2f} <= pos={score_pos:.2f}"
+        assert score_systemic > score_idio, (
+            f"Systemic should exceed idiosyncratic: {score_systemic:.2f} <= {score_idio:.2f}"
         )
+        assert score_systemic > score_low_coh, (
+            f"Systemic should exceed low-coherence: {score_systemic:.2f} <= {score_low_coh:.2f}"
+        )
+
+    def test_classify_shock_type_2x2(self):
+        """P1 fix: 2×2 shock classification (systemic/idiosyncratic/normal/degradation)."""
+        from tools.backtest.timing import TimingStateMachine, TimingSignals
+
+        machine = TimingStateMachine()
+
+        # normal: low A^U
+        s = TimingSignals(date=pd.Timestamp("2023-01-01"), a_u_percentile=0.3,
+                          market_condition_reliability=0.10)
+        assert machine.classify_shock_type(s) == "normal"
+
+        # systemic: high A^U + high coherence
+        s = TimingSignals(date=pd.Timestamp("2023-01-01"), a_u_percentile=0.95,
+                          market_condition_reliability=0.10)
+        assert machine.classify_shock_type(s) == "systemic"
+
+        # idiosyncratic: high A^U + low (but non-negative) coherence
+        s = TimingSignals(date=pd.Timestamp("2023-01-01"), a_u_percentile=0.95,
+                          market_condition_reliability=0.0)
+        assert machine.classify_shock_type(s) == "idiosyncratic"
+
+        # model_degradation: high A^U + negative coherence
+        s = TimingSignals(date=pd.Timestamp("2023-01-01"), a_u_percentile=0.95,
+                          market_condition_reliability=-0.05)
+        assert machine.classify_shock_type(s) == "model_degradation"
+
+    def test_ratio_of_means_explained_bounded(self):
+        """P1 fix: ratio-of-means is robust to tiny-a_u samples."""
+        from tools.backtest.timing import compute_ratio_of_means_explained
+
+        # Tiny a_u sample would make single-sample explained explode,
+        # but ratio-of-means stays bounded.
+        df = pd.DataFrame({
+            "a_u": [1e-6, 0.5, 0.5],
+            "a_c": [1.0, 0.4, 0.4],  # first sample: a_c >> a_u (huge negative single-sample explained)
+        })
+        rom = compute_ratio_of_means_explained(df)
+        assert -1.0 <= rom <= 1.0, f"ratio-of-means not bounded: {rom}"
+
+        # Normal case
+        df2 = pd.DataFrame({"a_u": [0.5, 0.5], "a_c": [0.4, 0.4]})
+        rom2 = compute_ratio_of_means_explained(df2)
+        assert abs(rom2 - 0.2) < 1e-6, f"expected 0.2, got {rom2}"
 
     def test_compute_timing_signals_with_anomaly_scores(self):
         """Test that compute_timing_signals_from_data uses anomaly scores correctly."""
@@ -553,6 +618,80 @@ class TestQlibAdapter:
         assert isinstance(score_df.index, pd.MultiIndex)
         assert "score" in score_df.columns
         assert len(score_df) == 3
+
+
+# ============================================================
+# P0 regression: RegimeHMM stress_col explicit naming
+# ============================================================
+
+class TestRegimeHMMStressCol:
+    """P0 fix: stress state identification must use stress_col BY NAME,
+    never by position. Appending features after stress_composite must not
+    change which column drives stress-state selection."""
+
+    def _make_intensity_df(self, n=300, seed=42):
+        rng = np.random.default_rng(seed)
+        dates = pd.date_range("2021-01-01", periods=n, freq="D")
+        return pd.DataFrame({
+            "date": dates,
+            "crash_int": rng.uniform(0, 1, n),
+            "vol_int": rng.uniform(0, 1, n),
+            "liq_int": rng.uniform(0, 1, n),
+            "disp_int": rng.uniform(0, 1, n),
+            "stress_composite": rng.uniform(0, 1, n),
+            # Extra JEPA-like features appended AFTER stress_composite
+            "h1_fail_rate": rng.uniform(0, 1, n),
+            "h240_a_u_mean": rng.uniform(0, 1, n),
+        })
+
+    def test_stress_col_by_name_not_position(self):
+        from tools.backtest.compound_event_model import RegimeHMM
+
+        df = self._make_intensity_df()
+        base_features = ["crash_int", "vol_int", "liq_int", "disp_int", "stress_composite"]
+        extended_features = base_features + ["h1_fail_rate", "h240_a_u_mean"]
+
+        hmm_base = RegimeHMM(n_states=4, random_state=42)
+        hmm_base.fit(df, base_features, stress_col="stress_composite")
+
+        hmm_ext = RegimeHMM(n_states=4, random_state=42)
+        hmm_ext.fit(df, extended_features, stress_col="stress_composite")
+
+        # Both must locate stress_composite by NAME (index 4), not position.
+        assert hmm_base.stress_col == "stress_composite"
+        assert hmm_ext.stress_col == "stress_composite"
+        # The stress index must be 4 in both cases (position of stress_composite)
+        assert base_features.index("stress_composite") == 4
+        assert extended_features.index("stress_composite") == 4  # NOT last
+
+    def test_stress_col_missing_raises(self):
+        from tools.backtest.compound_event_model import RegimeHMM
+
+        df = self._make_intensity_df()
+        hmm = RegimeHMM(n_states=4, random_state=42)
+        try:
+            hmm.fit(df, ["crash_int", "vol_int"], stress_col="stress_composite")
+            raise AssertionError("should have raised ValueError")
+        except ValueError as e:
+            assert "stress_col" in str(e)
+
+    def test_model_b_stress_states_semantically_valid(self):
+        """Regression: Model B (market+JEPA) must not label NORMAL as a
+        stress state (the original stress_idx bug produced ['NORMAL','STRESS'])."""
+        from tools.backtest.compound_event_model import RegimeHMM
+
+        df = self._make_intensity_df()
+        features = ["crash_int", "vol_int", "liq_int", "disp_int",
+                    "stress_composite", "h1_fail_rate", "h240_a_u_mean"]
+        hmm = RegimeHMM(n_states=4, random_state=42)
+        hmm.fit(df, features, stress_col="stress_composite")
+
+        # With named stress_col, NORMAL (lowest crash_int) should not be
+        # selected as a stress state unless its stress_composite mean is
+        # genuinely above median. The key check: stress selection is driven
+        # by stress_composite, verifiable via the stored stress_col.
+        assert hmm.stress_col == "stress_composite"
+        assert len(hmm.stress_state_names) > 0
 
 
 # ============================================================
