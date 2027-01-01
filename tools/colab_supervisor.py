@@ -260,6 +260,20 @@ if action == "start_train":
     return script
 
 
+def is_local_auth_error(text: str) -> bool:
+    """True when failure is local OAuth token refresh / interactive consent prompt, NOT VM death."""
+    return any(
+        s in text
+        for s in (
+            "Enter the authorization code",
+            "prompt=consent",
+            "token_usage=remote",
+            "\nAborted.",
+            "Failed to refresh token",
+        )
+    )
+
+
 class ColabClient:
     def __init__(self, colab_bin: str):
         self.colab_bin = colab_bin
@@ -274,7 +288,8 @@ class ColabClient:
                 capture_output=True, text=True, timeout=timeout + 60, stdin=subprocess.DEVNULL,
             )
             if p.returncode != 0:
-                raise RuntimeError(f"colab exec rc={p.returncode}: {p.stderr[-300:] or p.stdout[-300:]}")
+                combined = (p.stderr or "") + "\n" + (p.stdout or "")
+                raise RuntimeError(f"colab exec rc={p.returncode}: {combined[-600:]}")
             return p.stdout
         finally:
             Path(path).unlink(missing_ok=True)
@@ -285,13 +300,15 @@ class ColabClient:
             capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL,
         )
         if p.returncode != 0:
-            raise RuntimeError(f"colab new failed: {p.stdout[-300:]} {p.stderr[-300:]}")
+            raise RuntimeError(f"colab new failed: {(p.stdout or '')[-400:]} {(p.stderr or '')[-400:]}")
 
     def stop_session(self, session: str) -> None:
-        subprocess.run(
+        p = subprocess.run(
             [self.colab_bin, "stop", "-s", session],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
         )
+        if p.returncode != 0:
+            raise RuntimeError(f"colab stop rc={p.returncode}: {(p.stderr or '')[-300:]} {(p.stdout or '')[-300:]}")
 
 
 def _load_creds_b64() -> str:
@@ -368,7 +385,16 @@ def run_cmd(
                 remote = json.loads(line[len("REMOTE_JSON "):])
                 state["exec_failures"] = 0
         except Exception as e:
-            print(f"[sup] poll failed for {cur}: {e}", flush=True)
+            err_s = str(e)
+            print(f"[sup] poll failed for {cur}: {err_s}", flush=True)
+            if is_local_auth_error(err_s):
+                # Local OAuth refresh failure / stale proxy env in supervisor process must NEVER trigger VM rotation.
+                # Also skip action dispatch so a previously accumulated exec_failures cannot fire rotate_session.
+                state["exec_failures"] = 0
+                save_state()
+                print(f"[sup] local OAuth/auth failure (not a VM fault); keeping {cur} and retrying in {poll_sec}s", flush=True)
+                time.sleep(min(poll_sec, 60))
+                continue
         if remote is None:
             state["exec_failures"] = int(state.get("exec_failures", 0)) + 1
         save_state()
@@ -412,7 +438,13 @@ def run_cmd(
                 try:
                     cb.stop_session(cur)
                 except Exception as se:
-                    print(f"[sup] stop old session {cur} warning: {se}", flush=True)
+                    # Never create a replacement VM if we could not stop the old one (split-brain / double billing).
+                    print(f"[sup] stop old session {cur} FAILED ({str(se)[:200]}); aborting rotation and keeping {cur}", flush=True)
+                    state["session"] = cur
+                    state["exec_failures"] = 0
+                    save_state()
+                    time.sleep(poll_sec)
+                    continue
                 created = False
                 for attempt in range(12):
                     try:

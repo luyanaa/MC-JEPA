@@ -95,3 +95,22 @@ class TestColabSupervisor(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAuthSafety(unittest.TestCase):
+    def test_is_local_auth_error_detection(self):
+        self.assertTrue(cs.is_local_auth_error("Enter the authorization code: https://accounts.google.com...prompt=consent\nAborted."))
+        self.assertTrue(cs.is_local_auth_error("Failed to refresh token: SSLEOFError"))
+        self.assertFalse(cs.is_local_auth_error("SSLEOFError during HTTPS request"))
+        self.assertFalse(cs.is_local_auth_error("[colab] Session 'mcjepa-20k-r3' not found."))
+
+    def test_stop_session_uses_devnull_and_raises_on_rc(self):
+        from unittest import mock
+        cb = cs.ColabClient("/fake/colab")
+        with mock.patch("subprocess.run") as mrun:
+            mrun.return_value = mock.Mock(returncode=1, stdout="Aborted.", stderr="")
+            with self.assertRaises(RuntimeError):
+                cb.stop_session("mcjepa-20k-r3")
+            kwargs = mrun.call_args.kwargs
+            import subprocess
+            self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
