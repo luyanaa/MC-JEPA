@@ -1,0 +1,438 @@
+{
+  "version": "v1.0.0",
+  "created": "2027-01-01T23:20:47.045115",
+  "definitions_version": "v1.0.0",
+  "data_period": {
+    "start": "2020-01-02 00:00:00",
+    "end": "2025-12-31 00:00:00",
+    "n_days": 1455
+  },
+  "n_events": 22,
+  "events": [
+    {
+      "event_id": "CRASH_20200210",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20200210",
+      "end_date": "20200422",
+      "peak_date": "20200326",
+      "severity": "severe",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.1559624254369538
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "RALLY_20200213",
+      "event_type": "rally",
+      "definition_version": "v1.1.0",
+      "start_date": "20200213",
+      "end_date": "20200513",
+      "peak_date": "20200228",
+      "severity": "moderate",
+      "markers_triggered": {
+        "max_gain_pct": 0.16081683659859847
+      },
+      "detection_source": "rolling_window_gain_v1.1.0"
+    },
+    {
+      "event_id": "RALLY_20200706",
+      "event_type": "rally",
+      "definition_version": "v1.1.0",
+      "start_date": "20200706",
+      "end_date": "20200901",
+      "peak_date": "20200715",
+      "severity": "severe",
+      "markers_triggered": {
+        "max_gain_pct": 0.23991173169738292
+      },
+      "detection_source": "rolling_window_gain_v1.1.0"
+    },
+    {
+      "event_id": "RALLY_20210106",
+      "event_type": "rally",
+      "definition_version": "v1.1.0",
+      "start_date": "20210106",
+      "end_date": "20210209",
+      "peak_date": "20210127",
+      "severity": "mild",
+      "markers_triggered": {
+        "max_gain_pct": 0.12637020166585278
+      },
+      "detection_source": "rolling_window_gain_v1.1.0"
+    },
+    {
+      "event_id": "CRASH_20210301",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20210301",
+      "end_date": "20210412",
+      "peak_date": "20210316",
+      "severity": "severe",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.15298886046566237
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "CRASH_20220128",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20220128",
+      "end_date": "20220506",
+      "peak_date": "20220427",
+      "severity": "moderate",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.1439975906171387
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "VOLSPIKE_20220316",
+      "event_type": "vol_spike",
+      "definition_version": "v1.0.0",
+      "start_date": "20220316",
+      "end_date": "20220421",
+      "peak_date": "20220317",
+      "severity": "severe",
+      "markers_triggered": {
+        "rv_percentile": 0.996031746031746
+      },
+      "detection_source": "realized_volatility_percentile"
+    },
+    {
+      "event_id": "VOLSPIKE_20220427",
+      "event_type": "vol_spike",
+      "definition_version": "v1.0.0",
+      "start_date": "20220427",
+      "end_date": "20220519",
+      "peak_date": "20220511",
+      "severity": "severe",
+      "markers_triggered": {
+        "rv_percentile": 0.996031746031746
+      },
+      "detection_source": "realized_volatility_percentile"
+    },
+    {
+      "event_id": "CRASH_20220509",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20220509",
+      "end_date": "20220601",
+      "peak_date": "20220509",
+      "severity": "moderate",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.13939499426472737
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "RALLY_20220620",
+      "event_type": "rally",
+      "definition_version": "v1.1.0",
+      "start_date": "20220620",
+      "end_date": "20220727",
+      "peak_date": "20220627",
+      "severity": "mild",
+      "markers_triggered": {
+        "max_gain_pct": 0.1268018848412146
+      },
+      "detection_source": "rolling_window_gain_v1.1.0"
+    },
+    {
+      "event_id": "CRASH_20220919",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20220919",
+      "end_date": "20221130",
+      "peak_date": "20221013",
+      "severity": "moderate",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.10227353298828609
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "LIQDRY_20220920",
+      "event_type": "liq_dry",
+      "definition_version": "v1.0.0",
+      "start_date": "20220920",
+      "end_date": "20221014",
+      "peak_date": "20220930",
+      "severity": "severe",
+      "markers_triggered": {
+        "volume_percentile": 0.0
+      },
+      "detection_source": "volume_percentile"
+    },
+    {
+      "event_id": "CRASH_20230824",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20230824",
+      "end_date": "20230919",
+      "peak_date": "20230831",
+      "severity": "mild",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.08141141525417328
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "VOLSPIKE_20240117",
+      "event_type": "vol_spike",
+      "definition_version": "v1.0.0",
+      "start_date": "20240117",
+      "end_date": "20240319",
+      "peak_date": "20240117",
+      "severity": "severe",
+      "markers_triggered": {
+        "rv_percentile": 0.996031746031746
+      },
+      "detection_source": "realized_volatility_percentile"
+    },
+    {
+      "event_id": "CRASH_20240123",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20240123",
+      "end_date": "20240312",
+      "peak_date": "20240125",
+      "severity": "mild",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.08486614874826677
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "RALLY_20240223",
+      "event_type": "rally",
+      "definition_version": "v1.1.0",
+      "start_date": "20240223",
+      "end_date": "20240403",
+      "peak_date": "20240312",
+      "severity": "moderate",
+      "markers_triggered": {
+        "max_gain_pct": 0.1554287313014024
+      },
+      "detection_source": "rolling_window_gain_v1.1.0"
+    },
+    {
+      "event_id": "RALLY_20240927",
+      "event_type": "rally",
+      "definition_version": "v1.1.0",
+      "start_date": "20240927",
+      "end_date": "20241209",
+      "peak_date": "20241018",
+      "severity": "severe",
+      "markers_triggered": {
+        "max_gain_pct": 0.4272864303998812
+      },
+      "detection_source": "rolling_window_gain_v1.1.0"
+    },
+    {
+      "event_id": "VOLSPIKE_20240927",
+      "event_type": "vol_spike",
+      "definition_version": "v1.0.0",
+      "start_date": "20240927",
+      "end_date": "20241114",
+      "peak_date": "20240927",
+      "severity": "severe",
+      "markers_triggered": {
+        "rv_percentile": 0.996031746031746
+      },
+      "detection_source": "realized_volatility_percentile"
+    },
+    {
+      "event_id": "CRASH_20241010",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20241010",
+      "end_date": "20241226",
+      "peak_date": "20241029",
+      "severity": "moderate",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.13574584624114763
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "CRASH_20250106",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20250106",
+      "end_date": "20250213",
+      "peak_date": "20250108",
+      "severity": "mild",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.08666712447377309
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "CRASH_20250408",
+      "event_type": "crash",
+      "definition_version": "v1.1.0",
+      "start_date": "20250408",
+      "end_date": "20250514",
+      "peak_date": "20250415",
+      "severity": "moderate",
+      "markers_triggered": {
+        "max_drawdown_pct": 0.13085609556614003
+      },
+      "detection_source": "rolling_window_drawdown_v1.1.0"
+    },
+    {
+      "event_id": "RALLY_20250825",
+      "event_type": "rally",
+      "definition_version": "v1.1.0",
+      "start_date": "20250825",
+      "end_date": "20251023",
+      "peak_date": "20250902",
+      "severity": "mild",
+      "markers_triggered": {
+        "max_gain_pct": 0.14264373994713084
+      },
+      "detection_source": "rolling_window_gain_v1.1.0"
+    }
+  ],
+  "definitions": {
+    "crash": {
+      "version": "v1.0.0",
+      "description": "Sharp market drawdown within a short window",
+      "markers": {
+        "max_drawdown_pct": {
+          "op": ">",
+          "value": 0.08,
+          "window_days": 20
+        },
+        "decline_days_ratio": {
+          "op": ">",
+          "value": 0.6,
+          "window_days": 20
+        }
+      },
+      "severity_rules": {
+        "severe": {
+          "max_drawdown_pct": 0.15
+        },
+        "moderate": {
+          "max_drawdown_pct": 0.1
+        },
+        "mild": {
+          "max_drawdown_pct": 0.08
+        }
+      }
+    },
+    "rally": {
+      "version": "v1.0.0",
+      "description": "Sharp market run-up within a short window",
+      "markers": {
+        "max_gain_pct": {
+          "op": ">",
+          "value": 0.1,
+          "window_days": 20
+        },
+        "advance_days_ratio": {
+          "op": ">",
+          "value": 0.6,
+          "window_days": 20
+        }
+      },
+      "severity_rules": {
+        "severe": {
+          "max_gain_pct": 0.2
+        },
+        "moderate": {
+          "max_gain_pct": 0.15
+        },
+        "mild": {
+          "max_gain_pct": 0.1
+        }
+      }
+    },
+    "vol_spike": {
+      "version": "v1.0.0",
+      "description": "Volatility regime shift \u2014 realized vol significantly above baseline",
+      "markers": {
+        "rv_percentile": {
+          "op": ">",
+          "value": 0.95,
+          "lookback_days": 252
+        },
+        "rv_ratio": {
+          "op": ">",
+          "value": 2.0,
+          "baseline_days": 60
+        }
+      },
+      "severity_rules": {
+        "severe": {
+          "rv_percentile": 0.99
+        },
+        "moderate": {
+          "rv_percentile": 0.97
+        },
+        "mild": {
+          "rv_percentile": 0.95
+        }
+      }
+    },
+    "liq_dry": {
+      "version": "v1.0.0",
+      "description": "Sustained volume dry-up relative to baseline",
+      "markers": {
+        "volume_percentile": {
+          "op": "<",
+          "value": 0.1,
+          "lookback_days": 252
+        },
+        "volume_ratio": {
+          "op": "<",
+          "value": 0.5,
+          "baseline_days": 60
+        },
+        "sustained_days": {
+          "op": ">=",
+          "value": 10
+        }
+      },
+      "severity_rules": {
+        "severe": {
+          "volume_percentile": 0.05
+        },
+        "moderate": {
+          "volume_percentile": 0.08
+        },
+        "mild": {
+          "volume_percentile": 0.1
+        }
+      }
+    },
+    "regime_shift": {
+      "version": "v1.0.0",
+      "description": "CUSUM-detected persistent shift in return mean",
+      "markers": {
+        "cusum_signal": {
+          "op": ">",
+          "value": 5.0
+        },
+        "shift_magnitude": {
+          "op": ">",
+          "value": 0.005
+        }
+      },
+      "severity_rules": {
+        "severe": {
+          "shift_magnitude": 0.015
+        },
+        "moderate": {
+          "shift_magnitude": 0.01
+        },
+        "mild": {
+          "shift_magnitude": 0.005
+        }
+      }
+    }
+  }
+}

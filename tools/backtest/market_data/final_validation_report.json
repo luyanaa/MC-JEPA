@@ -1,0 +1,180 @@
+{
+  "timestamp": "2027-01-01T23:33:29.949394",
+  "config": {
+    "is_period": [
+      "2020-01-01",
+      "2021-12-31"
+    ],
+    "oos_period": [
+      "2022-01-01",
+      "2025-12-31"
+    ],
+    "hmm_states": 6,
+    "threshold_percentile": 0.9,
+    "delay_window_days": 20,
+    "rolling_window_days": 504,
+    "refit_frequency_days": 63,
+    "random_state": 42
+  },
+  "is_period": {
+    "start": "2020-01-02",
+    "end": "2021-12-31",
+    "days": 486
+  },
+  "oos_period": {
+    "start": "2022-01-04",
+    "end": "2025-12-31",
+    "days": 969
+  },
+  "frozen_threshold": 0.6440017724792646,
+  "oos_validation": {
+    "n_overlapping_events": 17,
+    "detected": 14,
+    "detection_rate": 0.8235294117647058,
+    "avg_delay_days": 4.928571428571429,
+    "max_delay_days": 18,
+    "fp_rate_compound": 0.07,
+    "fp_rate_hmm": 0.175,
+    "fp_days_compound": 42,
+    "fp_days_hmm": 105,
+    "outside_days": 600,
+    "oos_total_days": 969,
+    "overlapping_events": [
+      "CRASH_20220128",
+      "VOLSPIKE_20220316",
+      "VOLSPIKE_20220427",
+      "CRASH_20220509",
+      "RALLY_20220620",
+      "CRASH_20220919",
+      "LIQDRY_20220920",
+      "CRASH_20230824",
+      "VOLSPIKE_20240117",
+      "CRASH_20240123",
+      "RALLY_20240223",
+      "RALLY_20240927",
+      "VOLSPIKE_20240927",
+      "CRASH_20241010",
+      "CRASH_20250106",
+      "CRASH_20250408",
+      "RALLY_20250825"
+    ]
+  },
+  "rolling_validation": {
+    "n_windows": 16,
+    "refit_points": [
+      {
+        "train_start": "2020-01-02",
+        "train_end": "2022-01-27",
+        "test_start": "2022-01-28",
+        "test_end": "2022-05-10",
+        "threshold": 0.8210423417207231
+      },
+      {
+        "train_start": "2020-04-09",
+        "train_end": "2022-05-10",
+        "test_start": "2022-05-11",
+        "test_end": "2022-08-08",
+        "threshold": 0.8886294895850207
+      },
+      {
+        "train_start": "2020-07-14",
+        "train_end": "2022-08-08",
+        "test_start": "2022-08-09",
+        "test_end": "2022-11-11",
+        "threshold": 0.9023809523809501
+      },
+      {
+        "train_start": "2020-10-19",
+        "train_end": "2022-11-11",
+        "test_start": "2022-11-14",
+        "test_end": "2023-02-16",
+        "threshold": 0.9252380952380184
+      },
+      {
+        "train_start": "2021-01-15",
+        "train_end": "2023-02-16",
+        "test_start": "2023-02-17",
+        "test_end": "2023-05-22",
+        "threshold": 0.9112160585196488
+      },
+      {
+        "train_start": "2021-04-22",
+        "train_end": "2023-05-22",
+        "test_start": "2023-05-23",
+        "test_end": "2023-08-21",
+        "threshold": 0.903988081434862
+      },
+      {
+        "train_start": "2021-07-26",
+        "train_end": "2023-08-21",
+        "test_start": "2023-08-22",
+        "test_end": "2023-11-24",
+        "threshold": 0.9022023809523884
+      },
+      {
+        "train_start": "2021-11-01",
+        "train_end": "2023-11-24",
+        "test_start": "2023-11-27",
+        "test_end": "2024-03-01",
+        "threshold": 0.9004166666653611
+      },
+      {
+        "train_start": "2022-01-28",
+        "train_end": "2024-03-01",
+        "test_start": "2024-03-04",
+        "test_end": "2024-06-05",
+        "threshold": 0.9017261904761324
+      },
+      {
+        "train_start": "2022-05-11",
+        "train_end": "2024-06-05",
+        "test_start": "2024-06-06",
+        "test_end": "2024-09-03",
+        "threshold": 0.921948355780323
+      },
+      {
+        "train_start": "2022-08-09",
+        "train_end": "2024-09-03",
+        "test_start": "2024-09-04",
+        "test_end": "2024-12-10",
+        "threshold": 0.9206544622157945
+      },
+      {
+        "train_start": "2022-11-14",
+        "train_end": "2024-12-10",
+        "test_start": "2024-12-11",
+        "test_end": "2025-03-18",
+        "threshold": 0.9313095238095666
+      },
+      {
+        "train_start": "2023-02-17",
+        "train_end": "2025-03-18",
+        "test_start": "2025-03-19",
+        "test_end": "2025-06-20",
+        "threshold": 0.9007310928997176
+      },
+      {
+        "train_start": "2023-05-23",
+        "train_end": "2025-06-20",
+        "test_start": "2025-06-23",
+        "test_end": "2025-09-17",
+        "threshold": 0.9101190476190685
+      },
+      {
+        "train_start": "2023-08-22",
+        "train_end": "2025-09-17",
+        "test_start": "2025-09-18",
+        "test_end": "2025-12-23",
+        "threshold": 0.8046669585990934
+      },
+      {
+        "train_start": "2023-11-27",
+        "train_end": "2025-12-23",
+        "test_start": "2025-12-24",
+        "test_end": "2025-12-31",
+        "threshold": 0.8706547557765402
+      }
+    ],
+    "flag_rate": 0.11461619348054679
+  }
+}
